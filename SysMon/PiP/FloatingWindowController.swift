@@ -2,29 +2,18 @@ import Foundation
 import AVKit
 import AVFoundation
 import UIKit
-import CoreVideo
-import CoreMedia
 
-/// 画中画悬浮小窗（v1.2 修复版）。
+/// 画中画悬浮小窗（v1.3：改用「视频通话 PiP」通道 + 失败自动重试）。
 ///
-/// iOS 不允许第三方 App 创建"系统级悬浮窗"，唯一能在别的 App 之上显示
-/// 自绘内容的合法途径是「画中画」：把指标画面渲染进 `CVPixelBuffer`，
-/// 包成 `CMSampleBuffer` 喂给 `AVSampleBufferDisplayLayer`，
-/// 由 `AVPictureInPictureController` 把这一层显示成系统小窗。
+/// v1.1 / v1.2 走 `AVSampleBufferDisplayLayer` 作内容源，真机上报
+/// `PGPegasusErrorDomain 错误 -1003`——这是苹果私有 Pegasus 服务对该通道
+/// 首次启动的已知拒绝（Apple 开发者论坛多人复现，常见"第二次启动即成功"）。
 ///
-/// v1.1 不能悬浮的三个真实原因（本版全部修复）：
-/// 1. ★ PTS 与 controlTimebase 不匹配：controlTimebase 绑的是 host clock
-///    （时间从开机算起，可达几十万秒），而旧代码把 PTS 写成 frameCount/4
-///    （从 0.25 秒起）。相对时间基而言这些帧"过期了几十万秒"，
-///    AVSampleBufferDisplayLayer 全部丢弃 → 无任何可显示内容 →
-///    isPictureInPicturePossible 恒为 false → startPictureInPicture 静默失败。
-///    现在 PTS 直接取 CMTimebaseGetTime(controlTimebase)。
-/// 2. ★ CADisplayLink 与屏幕刷新绑定，App 一退到后台就停摆，
-///    不再喂新帧，小窗冻结几秒后被系统判定"播放结束"而收起。
-///    现在改用 DispatchSourceTimer(.main)，配合后台 audio 模式持续喂帧。
-/// 3. delegate 方法被 @MainActor 隔离（与 ObjC 非隔离协议冲突），
-///    且失败通知订阅后空实现，导致启动失败时看不到原因。
-///    现在全部 nonisolated + 跳主 actor，并解析通知中的错误。
+/// v1.3 改用苹果为视频通话 App 提供的官方 PiP 通道：
+/// `AVPictureInPictureController.ContentSource(activeVideoCallSourceView:contentViewController:)`
+/// + `AVPictureInPictureVideoCallViewController`。
+/// 不需要 CVPixelBuffer / CMSampleBuffer / 时间基，系统兼容性更好，
+/// 且失败时自动延迟重试（针对首次 -1003 的时序问题）。
 @MainActor
 final class FloatingWindowController: NSObject, ObservableObject {
 
@@ -41,9 +30,11 @@ final class FloatingWindowController: NSObject, ObservableObject {
     // MARK: - 核心对象
 
     private var pipController: AVPictureInPictureController?
-    private let displayLayer = AVSampleBufferDisplayLayer()
+    private var pipVideoVC: AVPictureInPictureVideoCallViewController?
+    private var pipImageView: UIImageView?
+    private var previewImageView: UIImageView?
 
-    /// 极低幅度音频源，仅用于维持 audio 会话存活（不放真静音，见下）
+    /// 极低幅度音频源，用于维持后台 audio 会话
     private var silentPlayer: AVAudioPlayer?
     private var renderTimer: DispatchSourceTimer?
     private let frameIntervalSeconds: Double = 0.5
@@ -51,52 +42,23 @@ final class FloatingWindowController: NSObject, ObservableObject {
     private var latestSnapshot: MetricsSnapshot = .empty
     private var lastRenderTime: CFTimeInterval = 0
 
-    /// 宿主 view。画中画要求 layer 附着在真实可见的视图上
+    /// 宿主 view（必须真实可见，作为 activeVideoCallSourceView）
     private weak var hostView: UIView?
-
     private var possibleObservation: NSKeyValueObservation?
-
-    /// 时间基。AVSampleBufferDisplayLayer 没有这个就不会推进播放
-    private var controlTimebase: CMTimebase?
-
-    /// 最近一帧的 PTS，保证严格单调递增
-    private var lastPTS: CMTime = .invalid
-
-    /// 用户是否主动要求悬浮（用于区分主动关闭与系统收起）
     private var wantActive = false
+    private var retryCount = 0
+    private let maxRetry = 3
 
     // MARK: - 初始化
 
     private override init() {
         super.init()
         isSupported = AVPictureInPictureController.isPictureInPictureSupported()
-        configureDisplayLayer()
         registerNotifications()
         updateDiagnostics()
     }
 
-    private func configureDisplayLayer() {
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.isOpaque = true
-        displayLayer.backgroundColor = UIColor.black.cgColor
-        displayLayer.preventsDisplaySleepDuringVideoPlayback = false
-
-        var tb: CMTimebase?
-        let status = CMTimebaseCreateWithSourceClock(
-            allocator: kCFAllocatorDefault,
-            sourceClock: CMClockGetHostTimeClock(),
-            timebaseOut: &tb
-        )
-        if status == noErr, let timebase = tb {
-            _ = CMTimebaseSetTime(timebase, time: CMClockGetTime(CMClockGetHostTimeClock()))
-            _ = CMTimebaseSetRate(timebase, rate: 1.0)
-            displayLayer.controlTimebase = timebase
-            controlTimebase = timebase
-        }
-    }
-
     private func registerNotifications() {
-        // 用原始字符串最保险，不同 SDK 的 Swift 导入名不一致
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(handlePipStart),
@@ -119,30 +81,31 @@ final class FloatingWindowController: NSObject, ObservableObject {
 
     // MARK: - 宿主视图
 
+    /// ContentView 的 PiPHostView 调用这里，把预览图挂到可见宿主上。
     func attachHostLayer(to view: UIView) {
-        guard hostView !== view else {
-            displayLayer.frame = view.bounds
-            return
-        }
+        guard hostView !== view else { return }
         hostView = view
-        displayLayer.frame = view.bounds
-        displayLayer.removeFromSuperlayer()
-        view.layer.addSublayer(displayLayer)
+        previewImageView?.removeFromSuperview()
+        let pv = UIImageView(frame: view.bounds)
+        pv.contentMode = .scaleAspectFill
+        pv.backgroundColor = UIColor(red: 0.05, green: 0.05, blue: 0.07, alpha: 1)
+        pv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.addSubview(pv)
+        previewImageView = pv
         updateDiagnostics()
     }
 
     func syncHostLayerFrame() {
         guard let host = hostView else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        displayLayer.frame = host.bounds
-        CATransaction.commit()
+        previewImageView?.frame = host.bounds
     }
 
     // MARK: - 开启 / 关闭
 
     func start() {
         wantActive = true
+        retryCount = 0
+
         guard isSupported else {
             lastError = "此设备不支持画中画"
             updateDiagnostics()
@@ -163,22 +126,31 @@ final class FloatingWindowController: NSObject, ObservableObject {
         configureAudioSession()
         startSilentAudio()
 
-        // 先喂一帧：layer 从未渲染过内容时系统不会允许启动画中画
+        // 先画一帧，保证宿主和小窗内容视图都不是空白
         let snap = MetricsStore.shared.snapshot
         latestSnapshot = snap
-        renderFrame(snap, force: true)
+        renderFrame(snap)
 
         if pipController == nil {
+            let vc = AVPictureInPictureVideoCallViewController()
+            vc.preferredContentSize = CGSize(width: 300, height: 200)  // 3:2
+            let iv = UIImageView(frame: CGRect(x: 0, y: 0, width: 600, height: 400))
+            iv.contentMode = .scaleAspectFill
+            iv.backgroundColor = UIColor(red: 0.05, green: 0.05, blue: 0.07, alpha: 1)
+            iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            vc.view.addSubview(iv)
+            pipImageView = iv
+            pipVideoVC = vc
+
             let source = AVPictureInPictureController.ContentSource(
-                sampleBufferDisplayLayer: displayLayer,
-                playbackDelegate: self
+                activeVideoCallSourceView: host,
+                contentViewController: vc
             )
             let controller = AVPictureInPictureController(contentSource: source)
             controller.delegate = self
             controller.canStartPictureInPictureAutomaticallyFromInline = true
             pipController = controller
 
-            // KVO：系统准备好内容源时会把 possible 翻成 true
             possibleObservation = controller.observe(
                 \.isPictureInPicturePossible,
                 options: [.initial, .new]
@@ -193,12 +165,13 @@ final class FloatingWindowController: NSObject, ObservableObject {
             }
         }
 
+        pipImageView?.image = previewImageView?.image
+
         startRendering()
         updateDiagnostics()
         startPipIfReady()
 
-        // 3 秒超时提示：把诊断状态一起给出来，方便定位卡在哪一步
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
             guard let self, self.wantActive else { return }
             guard let c = self.pipController else { return }
             if !self.isActive && !c.isPictureInPictureActive {
@@ -218,8 +191,24 @@ final class FloatingWindowController: NSObject, ObservableObject {
         c.startPictureInPicture()
     }
 
+    /// 针对 Pegasus 首次启动拒绝（-1003）的自动重试。
+    private func retryStartPip() {
+        guard wantActive, retryCount < maxRetry, pipController != nil else { return }
+        retryCount += 1
+        let delay = 0.5 * Double(retryCount)
+        Task { @MainActor [weak self] in
+            guard let self, self.wantActive else { return }
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard self.wantActive, let c = self.pipController,
+                  !self.isActive, !c.isPictureInPictureActive else { return }
+            self.updateDiagnostics()
+            c.startPictureInPicture()
+        }
+    }
+
     func stop() {
         wantActive = false
+        retryCount = maxRetry
         possibleObservation?.invalidate()
         possibleObservation = nil
         pipController?.stopPictureInPicture()
@@ -252,8 +241,6 @@ final class FloatingWindowController: NSObject, ObservableObject {
         try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     }
 
-    /// -60 dBFS / 20Hz 正弦波，人耳听不见，但采样值非 0，
-    /// 能让系统认为有真实音频在播，从而不降级后台 audio 会话。
     private func startSilentAudio() {
         guard silentPlayer == nil else { return }
         guard let url = Self.makeNearSilentWav(duration: 2.0) else { return }
@@ -325,9 +312,6 @@ final class FloatingWindowController: NSObject, ObservableObject {
 
     private func startRendering() {
         guard renderTimer == nil else { return }
-        // ★ 不能用 CADisplayLink：它绑定屏幕刷新，进后台立刻停摆，
-        //   小窗不再收到新帧，几秒后被系统判定"播放结束"而关闭。
-        //   DispatchSourceTimer 跑在 .main，配合后台 audio 模式可持续触发。
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 0.1,
                        repeating: .milliseconds(500),
@@ -338,8 +322,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
                 let now = CACurrentMediaTime()
                 guard now - self.lastRenderTime >= self.frameIntervalSeconds else { return }
                 self.lastRenderTime = now
-                self.renderFrame(MetricsStore.shared.snapshot, force: false)
-                // 万一系统把小窗收了但用户仍开着开关，尝试重新拉起
+                self.renderFrame(MetricsStore.shared.snapshot)
                 if self.wantActive, let c = self.pipController,
                    !c.isPictureInPictureActive, c.isPictureInPicturePossible {
                     c.startPictureInPicture()
@@ -355,106 +338,12 @@ final class FloatingWindowController: NSObject, ObservableObject {
         renderTimer = nil
     }
 
-    // MARK: - 画面渲染
-
-    private func renderFrame(_ snap: MetricsSnapshot, force: Bool) {
+    private func renderFrame(_ snap: MetricsSnapshot) {
         latestSnapshot = snap
         syncHostLayerFrame()
-
-        let size = CGSize(width: 600, height: 400)
-        guard let image = FloatingRenderer.render(snapshot: snap, size: size) else { return }
-        guard let buffer = Self.pixelBuffer(from: image, size: size) else { return }
-
-        // ★ 关键修复：PTS 必须与 controlTimebase 处于同一时间基。
-        //   controlTimebase 基于 host clock（开机至今的秒数），
-        //   旧代码用 frameCount/4（0.25 秒起）导致所有帧被判定为过期而丢弃。
-        let nowPTS = controlTimebase.map { CMTimebaseGetTime($0) }
-            ?? CMClockGetTime(CMClockGetHostTimeClock())
-        let pts: CMTime
-        if lastPTS.isValid && nowPTS <= lastPTS {
-            pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: 240))
-        } else {
-            pts = nowPTS
-        }
-        lastPTS = pts
-
-        let duration = CMTime(value: 1, timescale: 4)  // 4 fps，与 0.5s 喂帧留足余量
-        guard let sample = Self.sampleBuffer(from: buffer, presentationTime: pts, duration: duration) else { return }
-
-        if displayLayer.status == .failed {
-            displayLayer.flush()
-            if let tb = controlTimebase {
-                displayLayer.controlTimebase = tb
-            }
-        }
-        displayLayer.enqueue(sample)
-    }
-
-    private static func pixelBuffer(from image: UIImage, size: CGSize) -> CVPixelBuffer? {
-        let attrs: [CFString: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
-        ]
-        var pb: CVPixelBuffer?
-        let status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            Int(size.width),
-            Int(size.height),
-            kCVPixelFormatType_32BGRA,
-            attrs as CFDictionary,
-            &pb
-        )
-        guard status == kCVReturnSuccess, let buffer = pb else { return nil }
-
-        CVPixelBufferLockBaseAddress(buffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-
-        guard let ctx = CGContext(
-            data: CVPixelBufferGetBaseAddress(buffer),
-            width: Int(size.width),
-            height: Int(size.height),
-            bitsPerComponent: 8,
-            bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else { return nil }
-
-        ctx.setFillColor(UIColor.black.cgColor)
-        ctx.fill(CGRect(origin: .zero, size: size))
-
-        guard let cg = image.cgImage else { return nil }
-        ctx.draw(cg, in: CGRect(origin: .zero, size: size))
-        return buffer
-    }
-
-    private static func sampleBuffer(
-        from pixelBuffer: CVPixelBuffer,
-        presentationTime: CMTime,
-        duration: CMTime
-    ) -> CMSampleBuffer? {
-        var formatDesc: CMFormatDescription?
-        CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescriptionOut: &formatDesc
-        )
-        guard let format = formatDesc else { return nil }
-
-        var timing = CMSampleTimingInfo(
-            duration: duration,
-            presentationTimeStamp: presentationTime,
-            decodeTimeStamp: .invalid
-        )
-        var sample: CMSampleBuffer?
-        CMSampleBufferCreateReadyWithImageBuffer(
-            allocator: kCFAllocatorDefault,
-            imageBuffer: pixelBuffer,
-            formatDescription: format,
-            sampleTiming: &timing,
-            sampleBufferOut: &sample
-        )
-        return sample
+        guard let image = FloatingRenderer.render(snapshot: snap, size: CGSize(width: 600, height: 400)) else { return }
+        previewImageView?.image = image
+        pipImageView?.image = image
     }
 
     // MARK: - 诊断
@@ -469,14 +358,15 @@ final class FloatingWindowController: NSObject, ObservableObject {
             hostDesc = "未挂载"
         }
         let audioActive = AVAudioSession.sharedInstance().isOtherAudioPlaying ? "占用中" : "正常"
-        diagnostics = "可能启动:\(possible ? "是" : "否") · 帧:\(lastPTS.isValid ? "已喂" : "无") · 宿主:\(hostDesc) · 音频:\(audioActive)"
+        diagnostics = "可能启动:\(possible ? "是" : "否") · 画面:\(previewImageView?.image == nil ? "无" : "已绘") · 宿主:\(hostDesc) · 音频:\(audioActive) · 重试:\(retryCount)/\(maxRetry)"
     }
 
-    // MARK: - 通知（nonisolated，避免 Swift 6 actor 隔离导致回调失效）
+    // MARK: - 通知（nonisolated）
 
     @objc private nonisolated func handlePipStart() {
         Task { @MainActor in
             self.isActive = true
+            self.retryCount = 0
             self.lastError = nil
             self.updateDiagnostics()
         }
@@ -501,17 +391,19 @@ final class FloatingWindowController: NSObject, ObservableObject {
             self.isActive = false
             self.lastError = msg
             self.updateDiagnostics()
+            self.retryStartPip()
         }
     }
 }
 
-// MARK: - 代理（全部 nonisolated，符合 ObjC 非隔离协议）
+// MARK: - 代理（全部 nonisolated）
 
 extension FloatingWindowController: AVPictureInPictureControllerDelegate {
 
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor in
             self.isActive = true
+            self.retryCount = 0
             self.lastError = nil
             self.updateDiagnostics()
         }
@@ -528,10 +420,14 @@ extension FloatingWindowController: AVPictureInPictureControllerDelegate {
         _ controller: AVPictureInPictureController,
         failedToStartPictureInPictureWithError error: Error
     ) {
+        let nsErr = error as NSError
         Task { @MainActor in
             self.isActive = false
-            self.lastError = "启动悬浮窗失败：\(error.localizedDescription)"
+            self.lastError = "启动悬浮窗失败：\(error.localizedDescription)（\(nsErr.domain) \(nsErr.code)）"
             self.updateDiagnostics()
+            if nsErr.code == -1003 || self.retryCount < self.maxRetry {
+                self.retryStartPip()
+            }
         }
     }
 
@@ -558,38 +454,5 @@ extension FloatingWindowController: AVPictureInPictureControllerDelegate {
             }
             completionHandler(true)
         }
-    }
-}
-
-extension FloatingWindowController: AVPictureInPictureSampleBufferPlaybackDelegate {
-
-    nonisolated func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        setPlaying playing: Bool
-    ) {}
-
-    nonisolated func pictureInPictureControllerTimeRangeForPlayback(
-        _ pictureInPictureController: AVPictureInPictureController
-    ) -> CMTimeRange {
-        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
-    }
-
-    nonisolated func pictureInPictureControllerIsPlaybackPaused(
-        _ pictureInPictureController: AVPictureInPictureController
-    ) -> Bool {
-        false
-    }
-
-    nonisolated func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        didTransitionToRenderSize newRenderSize: CMVideoDimensions
-    ) {}
-
-    nonisolated func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        skipByInterval skipInterval: CMTime,
-        completion completionHandler: @escaping () -> Void
-    ) {
-        completionHandler()
     }
 }
