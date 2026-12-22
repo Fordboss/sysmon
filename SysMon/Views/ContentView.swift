@@ -259,7 +259,7 @@ struct ContentView: View {
                 if !floating.isSupported {
                     noteText("此设备或系统版本不支持画中画", color: .orange)
                 } else if floating.isActive {
-                    noteText("小窗已开启。离开 App 后仍会显示。", color: .secondary)
+                    noteText("小窗已开启。离开 App 后仍会显示。", color: .green)
                 } else {
                     noteText("开启后系统会占用音频通道，音乐 App 可能被短暂顶掉。", color: .secondary)
                 }
@@ -267,6 +267,8 @@ struct ContentView: View {
                 if let err = floating.lastError {
                     noteText(err, color: .orange)
                 }
+
+                noteText(floating.diagnostics, color: Color.white.opacity(0.4))
             }
         }
     }
