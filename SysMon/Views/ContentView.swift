@@ -243,17 +243,44 @@ struct ContentView: View {
                 .tint(Color(red: 0.31, green: 0.85, blue: 0.55))
                 .disabled(!floating.isSupported)
 
-                // 宿主预览：92×62（3:2），必须真实可见，画中画才能启动
+                // 宿主预览：92×46（2:1），必须真实可见，画中画才能启动
                 HStack(spacing: 10) {
                     PiPHostView()
-                        .frame(width: 92, height: 62)
+                        .frame(width: 92, height: 46)
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .stroke(Color.white.opacity(0.12), lineWidth: 1)
                         )
-                    Text("小窗预览")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("极小窗预览（2:1）")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        Text("约 2×1cm，系统按最小尺寸约束")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.white.opacity(0.38))
+                    }
+                }
+
+                // 内容浓度：系统 PiP 不支持真透视，调低亮度让小窗视觉变淡
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("小窗浓度")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                        Spacer()
+                        Text(String(format: "%.0f%%", floating.opacity * 100))
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: Binding<Double>(
+                        get: { floating.opacity },
+                        set: { floating.setOpacity($0) }
+                    ), in: 0.15...1.0)
+                    .tint(Color(red: 0.31, green: 0.85, blue: 0.55))
+                    Text("调低后小窗内容变淡、不挡眼；iOS 画中画不支持透过背景")
+                        .font(.system(size: 10))
+                        .foregroundStyle(Color.white.opacity(0.38))
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if !floating.isSupported {

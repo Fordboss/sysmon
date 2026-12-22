@@ -26,6 +26,8 @@ final class FloatingWindowController: NSObject, ObservableObject {
     @Published private(set) var possible = false
     @Published private(set) var lastError: String?
     @Published private(set) var diagnostics = "未启动"
+    /// 小窗内容浓度（0.15 ~ 1.0），越小越淡。系统 PiP 不能真透视，用黑色遮罩模拟淡出。
+    @Published private(set) var opacity: Double = 1.0
 
     // MARK: - 核心对象
 
@@ -38,6 +40,8 @@ final class FloatingWindowController: NSObject, ObservableObject {
     private var silentPlayer: AVAudioPlayer?
     private var renderTimer: DispatchSourceTimer?
     private let frameIntervalSeconds: Double = 0.5
+    private let frameSize = CGSize(width: 600, height: 300)   // v1.4：2:1 极小窗
+    private static let opacityKey = "sysmon.pip.opacity"
 
     private var latestSnapshot: MetricsSnapshot = .empty
     private var lastRenderTime: CFTimeInterval = 0
@@ -54,8 +58,22 @@ final class FloatingWindowController: NSObject, ObservableObject {
     private override init() {
         super.init()
         isSupported = AVPictureInPictureController.isPictureInPictureSupported()
+        opacity = Self.loadOpacity()
         registerNotifications()
         updateDiagnostics()
+    }
+
+    private static func loadOpacity() -> Double {
+        let v = UserDefaults.standard.double(forKey: opacityKey)
+        if v < 0.15 || v > 1.0 { return 1.0 }
+        return v
+    }
+
+    func setOpacity(_ value: Double) {
+        let clamped = min(max(value, 0.15), 1.0)
+        opacity = clamped
+        UserDefaults.standard.set(clamped, forKey: Self.opacityKey)
+        renderFrame(MetricsStore.shared.snapshot)
     }
 
     private func registerNotifications() {
@@ -133,8 +151,8 @@ final class FloatingWindowController: NSObject, ObservableObject {
 
         if pipController == nil {
             let vc = AVPictureInPictureVideoCallViewController()
-            vc.preferredContentSize = CGSize(width: 300, height: 200)  // 3:2
-            let iv = UIImageView(frame: CGRect(x: 0, y: 0, width: 600, height: 400))
+            vc.preferredContentSize = CGSize(width: 112, height: 56)   // v1.4：2:1，尽量贴近 2×1cm 最小窗
+            let iv = UIImageView(frame: CGRect(x: 0, y: 0, width: 600, height: 300))
             iv.contentMode = .scaleAspectFill
             iv.backgroundColor = UIColor(red: 0.05, green: 0.05, blue: 0.07, alpha: 1)
             iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -341,7 +359,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
     private func renderFrame(_ snap: MetricsSnapshot) {
         latestSnapshot = snap
         syncHostLayerFrame()
-        guard let image = FloatingRenderer.render(snapshot: snap, size: CGSize(width: 600, height: 400)) else { return }
+        guard let image = FloatingRenderer.render(snapshot: snap, size: frameSize, opacity: opacity) else { return }
         previewImageView?.image = image
         pipImageView?.image = image
     }
