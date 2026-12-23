@@ -232,18 +232,17 @@ struct ContentView: View {
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("画中画悬浮显示")
+                        Text("真透明悬浮小窗")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.white)
-                        Text("离开 App 后也能看到实时指标")
+                        Text("2×1cm 真透视，离开 App 后仍显示")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                 }
                 .tint(Color(red: 0.31, green: 0.85, blue: 0.55))
-                .disabled(!floating.isSupported)
 
-                // 宿主预览：92×46（2:1），必须真实可见，画中画才能启动
+                // PiP 回退用的宿主预览；HUD 通道开启时直接显示 112×56 透明窗
                 HStack(spacing: 10) {
                     PiPHostView()
                         .frame(width: 92, height: 46)
@@ -252,19 +251,18 @@ struct ContentView: View {
                                 .stroke(Color.white.opacity(0.12), lineWidth: 1)
                         )
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("极小窗预览（2:1）")
+                        Text("当前通道：\(floating.channel)")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
-                        Text("系统允许的最小 2:1 档，可捏合微调")
+                        Text("HUD 为右下角 112×56 透明窗；此预览供 PiP 回退用")
                             .font(.system(size: 10))
                             .foregroundStyle(Color.white.opacity(0.38))
                     }
                 }
 
-                // 内容浓度：系统 PiP 不支持真透视，调低亮度让小窗视觉变淡
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("小窗浓度")
+                        Text("小窗透明度")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(.white.opacity(0.9))
                         Spacer()
@@ -277,18 +275,16 @@ struct ContentView: View {
                         set: { floating.setOpacity($0) }
                     ), in: 0.15...1.0)
                     .tint(Color(red: 0.31, green: 0.85, blue: 0.55))
-                    Text("调低后小窗内容变淡、不挡眼；iOS 画中画不支持透过背景")
+                    Text("HUD 通道为真半透明，可直接透视背后内容；回退 PiP 时仅能做亮度淡出")
                         .font(.system(size: 10))
                         .foregroundStyle(Color.white.opacity(0.38))
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                if !floating.isSupported {
-                    noteText("此设备或系统版本不支持画中画", color: .orange)
-                } else if floating.isActive {
-                    noteText("小窗已开启。离开 App 后仍会显示。", color: .green)
+                if floating.isActive {
+                    noteText("小窗已开启（\(floating.channel)）。离开 App 后仍会显示。", color: .green)
                 } else {
-                    noteText("开启后系统会占用音频通道，音乐 App 可能被短暂顶掉。", color: .secondary)
+                    noteText("HUD 通道不占音频通道；若回退 PiP 则可能短暂顶掉音乐。", color: .secondary)
                 }
 
                 if let err = floating.lastError {

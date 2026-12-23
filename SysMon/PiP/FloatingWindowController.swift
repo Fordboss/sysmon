@@ -26,8 +26,12 @@ final class FloatingWindowController: NSObject, ObservableObject {
     @Published private(set) var possible = false
     @Published private(set) var lastError: String?
     @Published private(set) var diagnostics = "未启动"
-    /// 小窗内容浓度（0.15 ~ 1.0），越小越淡。系统 PiP 不能真透视，用黑色遮罩模拟淡出。
+    /// 当前悬浮通道：真透明 HUD / 画中画 / 未启动
+    @Published private(set) var channel = "未启动"
+    @Published private(set) var hudFallbackNote: String?
+    /// 小窗不透明度（0.15 ~ 1.0）。HUD 通道为真透视 alpha，PiP 回退时为亮度淡出。
     @Published private(set) var opacity: Double = 1.0
+    private var hudActive = false
 
     // MARK: - 核心对象
 
@@ -73,7 +77,11 @@ final class FloatingWindowController: NSObject, ObservableObject {
         let clamped = min(max(value, 0.15), 1.0)
         opacity = clamped
         UserDefaults.standard.set(clamped, forKey: Self.opacityKey)
-        renderFrame(MetricsStore.shared.snapshot)
+        if hudActive {
+            SysMonHUD.sharedInstance().setHudOpacity(clamped)
+        } else {
+            renderFrame(MetricsStore.shared.snapshot)
+        }
     }
 
     private func registerNotifications() {
@@ -123,6 +131,24 @@ final class FloatingWindowController: NSObject, ObservableObject {
     func start() {
         wantActive = true
         retryCount = 0
+
+        // v1.6：优先走 TrollStore 真透明全局 HUD 窗口；不可用则回退 v1.5 的 PiP 通道
+        if SysMonHUD.supported() {
+            if SysMonHUD.sharedInstance().startHUD(opacity) {
+                hudActive = true
+                channel = "真透明 HUD"
+                hudFallbackNote = nil
+                isActive = true
+                lastError = nil
+                startRendering()
+                updateDiagnostics()
+                return
+            }
+            channel = "画中画(HUD失败)"
+            hudFallbackNote = "透明 HUD 不可用：\(SysMonHUD.sharedInstance().lastError())，已回退画中画"
+        } else {
+            channel = "画中画"
+        }
 
         guard isSupported else {
             lastError = "此设备不支持画中画"
@@ -229,6 +255,17 @@ final class FloatingWindowController: NSObject, ObservableObject {
     func stop() {
         wantActive = false
         retryCount = maxRetry
+        if hudActive {
+            hudActive = false
+            SysMonHUD.sharedInstance().stopHUD()
+            stopRendering()
+            isActive = false
+            channel = "未启动"
+            hudFallbackNote = nil
+            lastError = nil
+            updateDiagnostics()
+            return
+        }
         possibleObservation?.invalidate()
         possibleObservation = nil
         pipController?.stopPictureInPicture()
@@ -236,6 +273,8 @@ final class FloatingWindowController: NSObject, ObservableObject {
         stopSilentAudio()
         deactivateAudioSession()
         isActive = false
+        channel = "未启动"
+        hudFallbackNote = nil
         lastError = nil
         updateDiagnostics()
     }
@@ -343,7 +382,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
                 guard now - self.lastRenderTime >= self.frameIntervalSeconds else { return }
                 self.lastRenderTime = now
                 self.renderFrame(MetricsStore.shared.snapshot)
-                if self.wantActive, let c = self.pipController,
+                if !self.hudActive, self.wantActive, let c = self.pipController,
                    !c.isPictureInPictureActive, c.isPictureInPicturePossible {
                     c.startPictureInPicture()
                 }
@@ -360,6 +399,15 @@ final class FloatingWindowController: NSObject, ObservableObject {
 
     private func renderFrame(_ snap: MetricsSnapshot) {
         latestSnapshot = snap
+        if hudActive {
+            SysMonHUD.sharedInstance().updateCpu(
+                snap.cpuUsage ?? 0,
+                mem: snap.memoryUsage,
+                down: snap.downloadSpeed,
+                up: snap.uploadSpeed
+            )
+            return
+        }
         syncHostLayerFrame()
         guard let image = FloatingRenderer.render(snapshot: snap, size: frameSize, opacity: opacity) else { return }
         previewImageView?.image = image
@@ -378,7 +426,10 @@ final class FloatingWindowController: NSObject, ObservableObject {
             hostDesc = "未挂载"
         }
         let audioActive = AVAudioSession.sharedInstance().isOtherAudioPlaying ? "占用中" : "正常"
-        diagnostics = "可能启动:\(possible ? "是" : "否") · 画面:\(previewImageView?.image == nil ? "无" : "已绘") · 宿主:\(hostDesc) · 音频:\(audioActive) · 重试:\(retryCount)/\(maxRetry)"
+        diagnostics = "通道:\(channel) · 可能启动:\(possible ? "是" : "否") · 画面:\(previewImageView?.image == nil ? "无" : "已绘") · 宿主:\(hostDesc) · 音频:\(audioActive) · 重试:\(retryCount)/\(maxRetry)"
+        if let note = hudFallbackNote {
+            diagnostics += " · \(note)"
+        }
     }
 
     // MARK: - 通知（nonisolated）
