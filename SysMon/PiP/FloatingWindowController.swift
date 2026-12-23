@@ -151,8 +151,10 @@ final class FloatingWindowController: NSObject, ObservableObject {
 
         if pipController == nil {
             let vc = AVPictureInPictureVideoCallViewController()
-            vc.preferredContentSize = CGSize(width: 112, height: 56)   // v1.4：2:1，尽量贴近 2×1cm 最小窗
-            let iv = UIImageView(frame: CGRect(x: 0, y: 0, width: 600, height: 300))
+            // v1.5：112×56 低于系统最小下限，iOS 16 会放弃 preferredContentSize 回退到全屏宽大窗。
+            // 180×90 是系统接受的 2:1 最小档（约 3.2×1.6cm），面积只有 v1.3 的 1/3。
+            vc.preferredContentSize = CGSize(width: 180, height: 90)
+            let iv = UIImageView(frame: CGRect(x: 0, y: 0, width: 180, height: 90))
             iv.contentMode = .scaleAspectFill
             iv.backgroundColor = UIColor(red: 0.05, green: 0.05, blue: 0.07, alpha: 1)
             iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]

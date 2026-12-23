@@ -255,7 +255,7 @@ struct ContentView: View {
                         Text("极小窗预览（2:1）")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
-                        Text("约 2×1cm，系统按最小尺寸约束")
+                        Text("系统允许的最小 2:1 档，可捏合微调")
                             .font(.system(size: 10))
                             .foregroundStyle(Color.white.opacity(0.38))
                     }
