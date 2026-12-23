@@ -134,7 +134,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
 
         // v1.6：优先走 TrollStore 真透明全局 HUD 窗口；不可用则回退 v1.5 的 PiP 通道
         if SysMonHUD.supported() {
-            if SysMonHUD.sharedInstance().startHUD(opacity) {
+            if SysMonHUD.sharedInstance().start(opacity) {
                 hudActive = true
                 channel = "真透明 HUD"
                 hudFallbackNote = nil
@@ -257,7 +257,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
         retryCount = maxRetry
         if hudActive {
             hudActive = false
-            SysMonHUD.sharedInstance().stopHUD()
+            SysMonHUD.sharedInstance().stop()
             stopRendering()
             isActive = false
             channel = "未启动"
