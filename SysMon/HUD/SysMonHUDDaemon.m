@@ -142,7 +142,8 @@ static const CGFloat kBottomMargin = 92.0;
 // v1.11：绝不能重写 _isSecure / _shouldCreateContextAsSecure 为 YES。
 // secure 窗口会被 SpringBoard 当不透明安全层合成，把半透明背景压成实心黑块；
 // v1.7 已真机验证真透明的 HUD 窗口没有这两项重写。
-// 仅保留拖动所需的 hitTest 放行。
+// v1.16：主进程兜底改成等大小窗口，窗口本身可以放行 hitTest，
+// 因为它的范围就只有面板大小，不会再吃掉整屏触摸。
 - (BOOL)_ignoresHitTest { return NO; }
 @end
 
@@ -345,6 +346,12 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
 - (void)buildUI {
     CGRect screen = [UIScreen mainScreen].bounds;
     SysMonDaemonWindow *window = nil;
+    CGPoint origin = SysMonPrefOrigin(screen);
+    self.origin = origin;
+    // v1.16：主进程兜底**用与面板等大的小窗口**，而不是全屏 clearColor 窗口。
+    // 全屏窗口即使 rootView 做穿透，窗口本身仍是层级 10000010 的触摸接收者，
+    // 实测会导致 App 界面整体点不动（用户必须杀进程重进）。等大窗口从结构上就不会吃整屏触摸。
+    CGRect windowFrame = self.isInline ? CGRectMake(origin.x, origin.y, kPanelW, kPanelH) : screen;
     if (self.isInline) {
         // v1.14：主进程兜底 HUD 必须绑定现有 UIWindowScene，
         // 否则 _contextId 恒为 0，registerWindow 不生效（v1.6 踩过的坑）。
@@ -359,39 +366,41 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
         }
         if (scene) {
             window = [[SysMonDaemonWindow alloc] initWithWindowScene:scene];
-            window.frame = scene.coordinateSpace.bounds;
+            window.frame = windowFrame;
         } else {
-            window = [[SysMonDaemonWindow alloc] initWithFrame:screen];
+            window = [[SysMonDaemonWindow alloc] initWithFrame:windowFrame];
         }
-        SysMonDaemonLog(@"inline buildUI scene=%@", scene);
+        SysMonDaemonLog(@"inline buildUI scene=%@ frame=%@", scene, NSStringFromCGRect(windowFrame));
     } else {
-        window = [[SysMonDaemonWindow alloc] initWithFrame:screen];
+        window = [[SysMonDaemonWindow alloc] initWithFrame:windowFrame];
     }
     window.backgroundColor = [UIColor clearColor];
     window.opaque = NO;
     window.windowLevel = 10000010.0;
-    // 与 TrollSpeed 一致：窗口本身允许 hitTest 以接收合成 UITouch 拖动；
-    // SpringBoard 托管窗口不拦截前台 App 的真实触摸。
     window.userInteractionEnabled = YES;
 
-    // 与 v1.7 真透明版一致：自建全屏 clearColor rootView，避免默认 VC.view 带不透明背景
+    // 与 v1.7 真透明版一致：自建 clearColor rootView，避免默认 VC.view 带不透明背景
+    CGRect rootFrame = self.isInline ? CGRectMake(0, 0, kPanelW, kPanelH) : screen;
     UIView *root = nil;
     if (self.isInline) {
-        SysMonDaemonRootView *rv = [[SysMonDaemonRootView alloc] initWithFrame:screen];
+        SysMonDaemonRootView *rv = [[SysMonDaemonRootView alloc] initWithFrame:rootFrame];
         rv.backgroundColor = [UIColor clearColor];
         rv.userInteractionEnabled = YES;
+        // 主进程兜底：整块 rootView 就是面板区域，直接放行
+        rv.interactiveRect = rootFrame;
         root = rv;
     } else {
-        root = [[UIView alloc] initWithFrame:screen];
+        root = [[UIView alloc] initWithFrame:rootFrame];
         root.backgroundColor = [UIColor clearColor];
         root.userInteractionEnabled = YES;
     }
     window.rootViewController = [[UIViewController alloc] init];
     window.rootViewController.view = root;
 
-    CGPoint origin = SysMonPrefOrigin(screen);
-    self.origin = origin;
-    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(origin.x, origin.y, kPanelW, kPanelH)];
+    // 主进程兜底：窗口已与面板等大，panel 从 (0,0) 开始；其余模式用屏幕绝对坐标
+    CGRect panelFrame = self.isInline ? CGRectMake(0, 0, kPanelW, kPanelH)
+                                      : CGRectMake(origin.x, origin.y, kPanelW, kPanelH);
+    UIView *panel = [[UIView alloc] initWithFrame:panelFrame];
     panel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.18];
     panel.layer.cornerRadius = 10.0;
     panel.clipsToBounds = YES;
@@ -406,8 +415,7 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     [panel addGestureRecognizer:pan];
     [root addSubview:panel];
     if ([root isKindOfClass:[SysMonDaemonRootView class]]) {
-        // 只在面板矩形内放行触摸，其余穿透，避免吃掉整屏点击
-        ((SysMonDaemonRootView *)root).interactiveRect = panel.frame;
+        ((SysMonDaemonRootView *)root).interactiveRect = panelFrame;
     }
 
     UIFont *font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
@@ -425,7 +433,14 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     [panel addSubview:self.memLabel];
 
     window.hidden = NO;
-    [window makeKeyAndVisible];
+    if (self.isInline) {
+        // v1.16：主进程兜底**绝不能** makeKeyAndVisible。
+        // 它会把 App 自己的 key window 抢走，导致主界面无法操作（必须杀进程重进才能设置）。
+        // 只把窗口显示出来即可；拖动用真实手指手势，不需要它是 key window。
+        SysMonDaemonLog(@"inline window shown level=%.0f", window.windowLevel);
+    } else {
+        [window makeKeyAndVisible];
+    }
 
     // v1.15（关键修正）：主进程兜底 HUD **也必须**交给 SpringBoard 托管。
     // v1.14 为了“更干净”跳过了托管，结果窗口只是普通 App 窗口，App 一进后台就被
@@ -564,6 +579,11 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     self.panel.alpha = SysMonPrefOpacity();
     CGPoint origin = SysMonPrefOrigin([UIScreen mainScreen].bounds);
     self.origin = origin;
+    if (self.isInline) {
+        // 主进程兜底：窗口本身就是那个小窗，移动窗口即可
+        self.window.frame = CGRectMake(origin.x, origin.y, kPanelW, kPanelH);
+        return;
+    }
     CGRect newFrame = CGRectMake(origin.x, origin.y, kPanelW, kPanelH);
     self.panel.frame = newFrame;
     UIView *rootView = self.panel.superview;
@@ -572,34 +592,29 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     }
 }
 
-/// v1.14：主进程兜底时，没有 HID 回调合成 touch，直接用手势自身的坐标拖动即可。
+/// v1.16：主进程兜底手拖动。
+/// 窗口与面板等大，所以拖动时**必须直接移动窗口**（面板在窗口内始终是 (0,0)），
+/// 否则动的是窗口内部的面板，窗口本身不动，看起来就像拖不动。
 - (void)panGestureRecognizedInline:(UIPanGestureRecognizer *)g {
-    if (!self.panel) return;
-    UIView *container = self.window ?: g.view.superview;
-    if (!container) return;
-    CGPoint loc = [g locationInView:container];
+    if (!self.window) return;
+    CGRect screen = [UIScreen mainScreen].bounds;
+    // 用屏幕坐标系里的位移，避免窗口自身移动导致坐标跟着漂移
+    CGPoint translation = [g translationInView:nil];
     if (g.state == UIGestureRecognizerStateBegan) {
-        self.dragOffset = CGPointMake(loc.x - self.panel.frame.origin.x,
-                                      loc.y - self.panel.frame.origin.y);
+        self.origin = self.window.frame.origin;
         return;
     }
     if (g.state == UIGestureRecognizerStateChanged || g.state == UIGestureRecognizerStateEnded) {
-        CGRect screen = [UIScreen mainScreen].bounds;
-        CGFloat x = MIN(MAX(loc.x - self.dragOffset.x, 4.0), CGRectGetWidth(screen) - kPanelW - 4.0);
-        CGFloat y = MIN(MAX(loc.y - self.dragOffset.y, 52.0), CGRectGetHeight(screen) - kPanelH - 8.0);
+        CGFloat x = MIN(MAX(self.origin.x + translation.x, 4.0), CGRectGetWidth(screen) - kPanelW - 4.0);
+        CGFloat y = MIN(MAX(self.origin.y + translation.y, 52.0), CGRectGetHeight(screen) - kPanelH - 8.0);
+        self.window.frame = CGRectMake(x, y, kPanelW, kPanelH);
+        [g setTranslation:CGPointZero inView:nil];
         self.origin = CGPointMake(x, y);
-        CGRect newFrame = CGRectMake(x, y, kPanelW, kPanelH);
-        self.panel.frame = newFrame;
-        // v1.15：面板移动后同步可触摸区域，否则拖动后点不到
-        UIView *rootView = self.panel.superview;
-        if ([rootView isKindOfClass:[SysMonDaemonRootView class]]) {
-            ((SysMonDaemonRootView *)rootView).interactiveRect = newFrame;
-        }
-        NSMutableDictionary *prefs = SysMonLoadPrefs();
-        prefs[kKeyOriginX] = @(x);
-        prefs[kKeyOriginY] = @(y);
-        SysMonSavePrefs(prefs);
         if (g.state == UIGestureRecognizerStateEnded) {
+            NSMutableDictionary *prefs = SysMonLoadPrefs();
+            prefs[kKeyOriginX] = @(x);
+            prefs[kKeyOriginY] = @(y);
+            SysMonSavePrefs(prefs);
             notify_post(kReloadNotify.UTF8String);
         }
     }
