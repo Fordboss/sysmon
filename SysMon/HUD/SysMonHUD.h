@@ -1,16 +1,14 @@
 #import <Foundation/Foundation.h>
 
-/// TrollStore 全局真透明悬浮窗（TrollSpeed / ChargeLimiter 同款 SpringBoard 窗口托管）。
-/// 仅提供与 Swift 侧交互的最小接口，不触碰指标采样与 PiP 代码。
+/// 主 App 侧：以 root 权限拉起 / 停止独立 HUD 守护进程（TrollSpeed 同款架构）。
+/// 守护进程自己采样、自己渲染、自己处理拖动，不随主 App 进入后台而挂起。
 @interface SysMonHUD : NSObject
 
 + (BOOL)supported;
-+ (instancetype)sharedInstance;
-
-- (BOOL)startHUD:(double)opacity;
-- (void)stopHUD;
-- (void)setHudOpacity:(double)opacity;
-- (void)updateCpu:(double)cpu mem:(double)mem down:(double)down up:(double)up;
-- (NSString *)lastError;
++ (BOOL)startDaemon;
++ (void)stopDaemon;
++ (BOOL)isDaemonRunning;
++ (void)setHudOpacity:(double)opacity;
++ (NSString *)lastError;
 
 @end

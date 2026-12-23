@@ -78,7 +78,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
         opacity = clamped
         UserDefaults.standard.set(clamped, forKey: Self.opacityKey)
         if hudActive {
-            SysMonHUD.sharedInstance().setHudOpacity(clamped)
+            SysMonHUD.setHudOpacity(clamped)
         } else {
             renderFrame(MetricsStore.shared.snapshot)
         }
@@ -138,20 +138,21 @@ final class FloatingWindowController: NSObject, ObservableObject {
         configureAudioSession()
         startSilentAudio()
 
-        // v1.6：优先走 TrollStore 真透明全局 HUD 窗口；不可用则回退 v1.5 的 PiP 通道
+        // v1.9：优先以 root 拉起独立 HUD 守护进程（真透明 + 后台实时 + 可拖动）；
+        // 不可用则回退 v1.5 的 PiP 通道
         if SysMonHUD.supported() {
-            if SysMonHUD.sharedInstance().start(opacity) {
+            if SysMonHUD.startDaemon() {
+                SysMonHUD.setHudOpacity(opacity)
                 hudActive = true
-                channel = "真透明 HUD"
+                channel = "独立 HUD 进程"
                 hudFallbackNote = nil
                 isActive = true
                 lastError = nil
-                startRendering()
                 updateDiagnostics()
                 return
             }
             channel = "画中画(HUD失败)"
-            hudFallbackNote = "透明 HUD 不可用：\(SysMonHUD.sharedInstance().lastError())，已回退画中画"
+            hudFallbackNote = "独立 HUD 启动失败：\(SysMonHUD.lastError())，已回退画中画"
         } else {
             channel = "画中画"
         }
@@ -263,7 +264,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
         retryCount = maxRetry
         if hudActive {
             hudActive = false
-            SysMonHUD.sharedInstance().stop()
+            SysMonHUD.stopDaemon()
             stopRendering()
             stopSilentAudio()
             deactivateAudioSession()
@@ -407,15 +408,8 @@ final class FloatingWindowController: NSObject, ObservableObject {
 
     private func renderFrame(_ snap: MetricsSnapshot) {
         latestSnapshot = snap
-        if hudActive {
-            SysMonHUD.sharedInstance().updateCpu(
-                snap.cpuUsage ?? 0,
-                mem: snap.memoryUsage,
-                down: snap.downloadSpeed,
-                up: snap.uploadSpeed
-            )
-            return
-        }
+        // v1.9：HUD 由独立守护进程自己采样与刷新，主 App 不再喂帧
+        if hudActive { return }
         syncHostLayerFrame()
         guard let image = FloatingRenderer.render(snapshot: snap, size: frameSize, opacity: opacity) else { return }
         previewImageView?.image = image

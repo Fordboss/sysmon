@@ -235,7 +235,7 @@ struct ContentView: View {
                         Text("真透明悬浮小窗")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(.white)
-                        Text("2×1cm 真透视，离开 App 后仍显示")
+                        Text("2×1cm 真透视 · 后台实时刷新 · 可手指拖动")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -254,7 +254,7 @@ struct ContentView: View {
                         Text("当前通道：\(floating.channel)")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
-                        Text("HUD 为右下角 112×56 透明窗；此预览供 PiP 回退用")
+                        Text("独立 root 进程常驻，默认右下角 112×56；此预览供 PiP 回退用")
                             .font(.system(size: 10))
                             .foregroundStyle(Color.white.opacity(0.38))
                     }

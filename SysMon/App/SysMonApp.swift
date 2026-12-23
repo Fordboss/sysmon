@@ -1,7 +1,6 @@
 import SwiftUI
 import UIKit
 
-@main
 struct SysMonApp: App {
 
     @ObservedObject private var store = MetricsStore.shared
