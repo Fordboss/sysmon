@@ -26,6 +26,12 @@
 
 #pragma mark - 工具
 
+/// 把滑条 0.15~1.0 映射到 HUD alpha 0.35~1.0：最淡也保证文字可读
+static double SYMHudAlpha(double opacity) {
+    double c = MIN(MAX(opacity, 0.15), 1.0);
+    return 0.35 + (c - 0.15) / 0.85 * 0.65;
+}
+
 static NSString *SYMFormatSpeed(double bytesPerSec) {
     double v = MAX(0.0, bytesPerSec);
     if (v < 1024.0) {
@@ -94,6 +100,24 @@ static NSString *SYMFormatSpeed(double bytesPerSec) {
     CGFloat originY = CGRectGetHeight(screen) - panelH - 92.0;
 
     SysMonHUDWindow *window = [[SysMonHUDWindow alloc] initWithFrame:screen];
+    // v1.7 关键修复：额外创建的 UIWindow 必须关联到当前 UIWindowScene，
+    // 否则 WindowServer 不会为它创建 context，_contextId 恒为 0，
+    // SBSAccessibilityWindowHostingController 注册失败并静默回退 PiP。
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *scene = nil;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) {
+                scene = (UIWindowScene *)s;
+                break;
+            }
+        }
+        if (scene != nil) {
+            window.windowScene = scene;
+        } else {
+            self.errorText = @"未找到已连接的 UIWindowScene";
+            return NO;
+        }
+    }
     window.backgroundColor = [UIColor clearColor];
     window.opaque = NO;
     window.windowLevel = 10000010.0;
@@ -107,13 +131,14 @@ static NSString *SYMFormatSpeed(double bytesPerSec) {
     window.rootViewController = vc;
 
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(originX, originY, panelW, panelH)];
-    panel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.32];
+    // 真透视：底只有 18% 黑，保证浅色壁纸下可读、同时一眼能透过看到背后内容
+    panel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.18];
     panel.layer.cornerRadius = 10.0;
     panel.clipsToBounds = YES;
-    panel.alpha = MIN(MAX(opacity, 0.05), 1.0);
+    panel.alpha = SYMHudAlpha(opacity);
     [root addSubview:panel];
 
-    UIFont *font = [UIFont monospacedDigitSystemFontOfSize:9.5 weight:UIFontWeightSemibold];
+    UIFont *font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
     UIColor *netColor = [UIColor colorWithRed:1.0 green:0.72 blue:0.38 alpha:1.0];
     UIColor *cpuColor = [UIColor colorWithRed:0.55 green:0.68 blue:1.0 alpha:1.0];
     UIColor *memColor = [UIColor colorWithRed:0.42 green:0.92 blue:0.62 alpha:1.0];
@@ -128,14 +153,15 @@ static NSString *SYMFormatSpeed(double bytesPerSec) {
     [panel addSubview:self.memLabel];
 
     window.hidden = NO;
+    [window makeKeyAndVisible];
     unsigned int contextId = [window _contextId];
     if (contextId == 0) {
-        [window makeKeyAndVisible];
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.15, false);
         contextId = [window _contextId];
     }
     if (contextId == 0) {
         window.hidden = YES;
-        self.errorText = @"无法获取窗口 contextId";
+        self.errorText = @"无法获取窗口 contextId（windowScene 已绑定）";
         return NO;
     }
 
@@ -181,7 +207,7 @@ static NSString *SYMFormatSpeed(double bytesPerSec) {
 }
 
 - (void)setHudOpacity:(double)opacity {
-    self.panel.alpha = MIN(MAX(opacity, 0.05), 1.0);
+    self.panel.alpha = SYMHudAlpha(opacity);
 }
 
 - (void)updateCpu:(double)cpu mem:(double)mem down:(double)down up:(double)up {
