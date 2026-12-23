@@ -6,6 +6,8 @@
 #import <spawn.h>
 #import <unistd.h>
 #import <signal.h>
+#import <string.h>
+#import <stdlib.h>
 #import <ifaddrs.h>
 #import <net/if_dl.h>
 #import <mach/mach.h>

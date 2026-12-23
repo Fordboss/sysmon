@@ -1,6 +1,7 @@
 #import "SysMonHUD.h"
 #import "SysMonHUDDaemon.h"
 #import <dlfcn.h>
+#import <objc/runtime.h>
 #import <notify.h>
 #import <spawn.h>
 #import <signal.h>
