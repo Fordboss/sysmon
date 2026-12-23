@@ -224,8 +224,10 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     id rep = [repCls representationWithHIDEvent:event hidStreamIdentifier:@"UIApplicationEvents"];
     if (!rep) return;
 
-    // 避开 Foundation / UIKit 里其他同名 location 方法造成的重载歧义
-    CGPoint loc = ((CGPoint (*)(id, SEL))objc_msgSend)(rep, @selector(location));
+    // 用 KVC 避开 Foundation / UIKit 里其他同名 location 方法造成的重载歧义
+    NSValue *locValue = [rep valueForKey:@"location"];
+    if (![locValue isKindOfClass:[NSValue class]]) return;
+    CGPoint loc = locValue.CGPointValue;
     BOOL down = [rep isTouchDown];
     BOOL move = [rep isMove];
     BOOL up = [rep isLift] || [rep isInRangeLift] || [rep isCancel];
