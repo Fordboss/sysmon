@@ -132,6 +132,12 @@ final class FloatingWindowController: NSObject, ObservableObject {
         wantActive = true
         retryCount = 0
 
+        // v1.8：无论 HUD 还是 PiP，都必须先起后台保活。
+        // HUD 不占音频通道，但 App 退到后台若无 UIBackgroundModes=audio 保活，
+        // 进程会被系统挂起 → MetricsStore 采样停摆 → 小窗网速恒 0。
+        configureAudioSession()
+        startSilentAudio()
+
         // v1.6：优先走 TrollStore 真透明全局 HUD 窗口；不可用则回退 v1.5 的 PiP 通道
         if SysMonHUD.supported() {
             if SysMonHUD.sharedInstance().start(opacity) {
@@ -259,6 +265,8 @@ final class FloatingWindowController: NSObject, ObservableObject {
             hudActive = false
             SysMonHUD.sharedInstance().stop()
             stopRendering()
+            stopSilentAudio()
+            deactivateAudioSession()
             isActive = false
             channel = "未启动"
             hudFallbackNote = nil
