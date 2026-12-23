@@ -38,11 +38,23 @@
 - (void)registerWindowWithContextID:(unsigned int)contextId atLevel:(double)level;
 @end
 
+// v1.12：对齐 TrollSpeed 已验证的 UIEventFetcher 安装链（iOS 16 走 _installEventRunLoopSources:）
+@interface NSObject (SysMonUIEventSPI)
+- (void)_installEventRunLoopSources:(CFRunLoopRef)runLoop;
+- (void)setEventFetcherSink:(id)sink;
+@end
+
+@interface UIApplication (SysMonDaemonSPI)
+- (void)_accessibilityInit;
+- (void)__completeAndRunAsPlugin;
+@end
+
 #pragma mark - 常量
 
 static NSString *const kDismissNotify = @"com.sysmon.hud.dismiss";
 static NSString *const kReloadNotify  = @"com.sysmon.hud.reload";
 static NSString *const kPidPath       = @"/var/mobile/Library/Caches/com.sysmon.hud.pid";
+static NSString *const kReadyPath     = @"/var/mobile/Library/Caches/com.sysmon.hud.ready";
 static NSString *const kPrefsPath     = @"/var/mobile/Library/Preferences/com.sysmon.hud.plist";
 static NSString *const kKeyOpacity    = @"opacity";
 static NSString *const kKeyOriginX    = @"originX";
@@ -59,6 +71,35 @@ static const CGFloat kBottomMargin = 92.0;
 @end
 
 @implementation SysMonDaemonApplication
+// 与 TrollSpeed HUDMainApplication 一致：安装 UIEventDispatcher 的事件 runloop source
+// 和 UIEventFetcher，否则插件进程的 UIApplication 无法进入正常的事件循环。
+- (instancetype)init {
+    if (self = [super init]) {
+        @try {
+            id dispatcher = [self valueForKey:@"eventDispatcher"];
+            if ([dispatcher respondsToSelector:@selector(_installEventRunLoopSources:)]) {
+                [dispatcher _installEventRunLoopSources:CFRunLoopGetMain()];
+            }
+            Class fetcherCls = objc_getClass("UIEventFetcher");
+            if (dispatcher && fetcherCls) {
+                id fetcher = [[fetcherCls alloc] init];
+                [dispatcher setValue:fetcher forKey:@"eventFetcher"];
+                if ([fetcher respondsToSelector:@selector(setEventFetcherSink:)]) {
+                    [fetcher setEventFetcherSink:dispatcher];
+                } else {
+                    [fetcher setValue:dispatcher forKey:@"eventFetcherSink"];
+                }
+                [self setValue:fetcher forKey:@"eventFetcher"];
+            }
+        } @catch (NSException *e) {
+            // 极端系统版本差异时忽略，不让 daemon 因事件链初始化失败而直接退出
+        }
+    }
+    return self;
+}
+@end
+
+@interface SysMonDaemonDelegate : NSObject <UIApplicationDelegate>
 @end
 
 @interface SysMonDaemonWindow : UIWindow
@@ -202,6 +243,8 @@ static double SysMonReadMem(void) {
 @property (assign, nonatomic) CFTimeInterval lastSampleTime;
 @property (assign, nonatomic) double smoothDown;
 @property (assign, nonatomic) double smoothUp;
+@property (strong, nonatomic) SBSAccessibilityWindowHostingController *hostingController;
+- (void)registerNotifications;
 @end
 
 static SysMonDaemon *gDaemon = nil;
@@ -299,18 +342,35 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     }
     if (contextId != 0) {
         [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"] load];
-        id hosting = [[objc_getClass("SBSAccessibilityWindowHostingController") alloc] init];
-        [hosting registerWindowWithContextID:contextId atLevel:window.windowLevel];
+        // v1.12：必须强持有托管控制器（TrollSpeed 将其存为 ivar），否则方法返回即释放
+        self.hostingController = [[objc_getClass("SBSAccessibilityWindowHostingController") alloc] init];
+        [self.hostingController registerWindowWithContextID:contextId atLevel:window.windowLevel];
         // 注册后再次确认窗口层无 opaque 背景，防止托管过程重置
         window.backgroundColor = [UIColor clearColor];
         window.opaque = NO;
         self.window = window;
         self.panel = panel;
+        [@"ready" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     } else {
         // 极端兜底：窗口仍留在 App 进程内（仅前台可见），不至于彻底白干
         self.window = window;
         self.panel = panel;
+        [@"no-context" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
+}
+
+- (void)registerNotifications {
+    int dismissToken = 0;
+    notify_register_dispatch(kDismissNotify.UTF8String, &dismissToken, dispatch_get_main_queue(), ^(int token) {
+        notify_cancel(token);
+        [[NSFileManager defaultManager] removeItemAtPath:kPidPath error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:kReadyPath error:nil];
+        exit(0);
+    });
+    int reloadToken = 0;
+    notify_register_dispatch(kReloadNotify.UTF8String, &reloadToken, dispatch_get_main_queue(), ^(int token) {
+        [gDaemon reloadPrefs];
+    });
 }
 
 - (UILabel *)makeLabel:(CGRect)frame font:(UIFont *)font color:(UIColor *)color {
@@ -385,6 +445,19 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
 
 @end
 
+@implementation SysMonDaemonDelegate
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    SysMonDaemon *daemon = gDaemon;
+    if (!daemon) return YES;
+    [daemon buildUI];
+    [TSEventFetcher prepare];
+    [daemon tick];
+    [NSTimer scheduledTimerWithTimeInterval:0.5 target:daemon selector:@selector(tick) userInfo:nil repeats:YES];
+    [daemon registerNotifications];
+    return YES;
+}
+@end
+
 #pragma mark - 进程入口
 
 static void *SysMonDlsym(NSString *framework, NSString *symbol) {
@@ -405,8 +478,12 @@ void SysMonRunHUDDaemon(void) {
         [[NSFileManager defaultManager] createDirectoryAtPath:[kPidPath stringByDeletingLastPathComponent]
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         [[NSString stringWithFormat:@"%d", getpid()] writeToFile:kPidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:kReadyPath error:nil];
 
-        // 与 TrollSpeed 完全一致的插件进程初始化链
+        // v1.12：逐行对齐 TrollSpeed HUDApp.mm 的 -hud 初始化链
+        [UIScreen initialize];
+        CFRunLoopGetCurrent();
+
         void (*GSInitializeFn)(void) = (void (*)(void))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"GSInitialize");
         void (*BKSDisplayServicesStartFn)(void) = (void (*)(void))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"BKSDisplayServicesStart");
         void (*UIApplicationInitializeFn)(void) = (void (*)(void))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"UIApplicationInitialize");
@@ -421,8 +498,10 @@ void SysMonRunHUDDaemon(void) {
         if (BKSDisplayServicesStartFn) BKSDisplayServicesStartFn();
         if (UIApplicationInitializeFn) UIApplicationInitializeFn();
         if (UIApplicationInstantiateSingletonFn) UIApplicationInstantiateSingletonFn(objc_getClass("SysMonDaemonApplication"));
+        [UIApplication.sharedApplication setDelegate:[[SysMonDaemonDelegate alloc] init]];
         [UIApplication.sharedApplication _accessibilityInit];
 
+        [NSRunLoop currentRunLoop];
         if (registerHIDFn) {
             registerHIDFn(SysMonHIDEventCallback);
         }
@@ -430,26 +509,11 @@ void SysMonRunHUDDaemon(void) {
             if (GSEventInitializeFn) GSEventInitializeFn(0);
             if (GSEventPushRunLoopModeFn) GSEventPushRunLoopModeFn(kCFRunLoopDefaultMode);
         }
-        [UIApplication.sharedApplication __completeAndRunAsPlugin];
 
+        // delegate 的 didFinishLaunchingWithOptions: 会在 __completeAndRunAsPlugin 中建窗，
+        // 因此 gDaemon 必须在此之前就绪。
         gDaemon = [[SysMonDaemon alloc] init];
-        [gDaemon buildUI];
-        [TSEventFetcher prepare];
-        [gDaemon tick];
-
-        // 0.5 秒独立采样，完全不依赖主 App 进程是否存活
-        [NSTimer scheduledTimerWithTimeInterval:0.5 target:gDaemon selector:@selector(tick) userInfo:nil repeats:YES];
-
-        int dismissToken = 0;
-        notify_register_dispatch(kDismissNotify.UTF8String, &dismissToken, dispatch_get_main_queue(), ^(int token) {
-            notify_cancel(token);
-            [[NSFileManager defaultManager] removeItemAtPath:kPidPath error:nil];
-            exit(0);
-        });
-        int reloadToken = 0;
-        notify_register_dispatch(kReloadNotify.UTF8String, &reloadToken, dispatch_get_main_queue(), ^(int token) {
-            [gDaemon reloadPrefs];
-        });
+        [UIApplication.sharedApplication __completeAndRunAsPlugin];
 
         CFRunLoopRun();
     }

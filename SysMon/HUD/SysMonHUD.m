@@ -18,6 +18,7 @@ extern int posix_spawnattr_set_persona_gid_np(const posix_spawnattr_t *__restric
 static NSString *const kDismissNotify = @"com.sysmon.hud.dismiss";
 static NSString *const kReloadNotify  = @"com.sysmon.hud.reload";
 static NSString *const kPidPath       = @"/var/mobile/Library/Caches/com.sysmon.hud.pid";
+static NSString *const kReadyPath     = @"/var/mobile/Library/Caches/com.sysmon.hud.ready";
 static NSString *const kPrefsPath     = @"/var/mobile/Library/Preferences/com.sysmon.hud.plist";
 static NSString *const kKeyOpacity    = @"opacity";
 
@@ -49,8 +50,17 @@ static NSString *gLastError = @"";
 }
 
 + (void)stopDaemon {
+    // v1.12：旧守护进程收到 dismiss 后是异步 exit，若不等它真正退出，
+    // 它会在新进程写完 pid/ready 之后把新文件删掉，造成「已退出」误判。
+    NSString *s = [NSString stringWithContentsOfFile:kPidPath encoding:NSUTF8StringEncoding error:nil];
+    pid_t pid = s ? (pid_t)s.intValue : 0;
     notify_post(kDismissNotify.UTF8String);
+    if (pid > 0) {
+        for (int i = 0; i < 20 && kill(pid, 0) == 0; i++) usleep(50000);
+        if (kill(pid, 0) == 0) kill(pid, SIGKILL);
+    }
     [[NSFileManager defaultManager] removeItemAtPath:kPidPath error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:kReadyPath error:nil];
 }
 
 + (BOOL)startDaemon {
@@ -90,10 +100,25 @@ static NSString *gLastError = @"";
         gLastError = [NSString stringWithFormat:@"root 拉起失败：%s", strerror(rc)];
         return NO;
     }
-    // 刻意不 waitpid：TrollSpeed 关键设计，让 HUD 守护进程脱离主 App 独立常驻
-    usleep(400000);
-    if (![self isDaemonRunning]) {
-        gLastError = [NSString stringWithFormat:@"HUD 守护进程 pid=%d 已退出", pid];
+    // 刻意不 waitpid：TrollSpeed 关键设计，让 HUD 守护进程脱离主 App 独立常驻。
+    // 等待窗口注册完成标记，区分「进程崩了」和「进程活着但窗口没建起来」。
+    NSString *reason = nil;
+    BOOL ready = NO;
+    for (int i = 0; i < 40; i++) {
+        usleep(50000);
+        NSString *state = [NSString stringWithContentsOfFile:kReadyPath encoding:NSUTF8StringEncoding error:nil];
+        if ([state isEqualToString:@"ready"]) { ready = YES; break; }
+        if ([state isEqualToString:@"no-context"]) {
+            reason = @"窗口 _contextId=0，SpringBoard 注册失败";
+            break;
+        }
+        if (![self isDaemonRunning]) {
+            reason = [NSString stringWithFormat:@"HUD 守护进程 pid=%d 已退出", pid];
+            break;
+        }
+    }
+    if (!ready) {
+        gLastError = reason ?: [NSString stringWithFormat:@"HUD 守护进程 pid=%d 2 秒内未完成窗口注册", pid];
         return NO;
     }
     return YES;
