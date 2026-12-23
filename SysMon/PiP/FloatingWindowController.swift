@@ -30,7 +30,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
     @Published private(set) var channel = "未启动"
     @Published private(set) var hudFallbackNote: String?
     /// 小窗不透明度（0.15 ~ 1.0）。HUD 通道为真透视 alpha，PiP 回退时为亮度淡出。
-    @Published private(set) var opacity: Double = 1.0
+    @Published private(set) var opacity: Double = 0.65
     private var hudActive = false
 
     // MARK: - 核心对象
@@ -69,7 +69,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
 
     private static func loadOpacity() -> Double {
         let v = UserDefaults.standard.double(forKey: opacityKey)
-        if v < 0.15 || v > 1.0 { return 1.0 }
+        if v < 0.15 || v > 1.0 { return 0.65 }
         return v
     }
 

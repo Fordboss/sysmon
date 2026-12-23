@@ -57,8 +57,11 @@ static NSString *gLastError = @"";
     gLastError = @"";
     [self stopDaemon];
 
-    // 把当前透明度写入共享 plist，供守护进程首次启动读取
-    [self setHudOpacity:1.0];
+    // v1.11：保留用户已调好的透明度，仅在首次启动时写默认值 0.65；
+    // 旧版每次 startDaemon 都强制 setHudOpacity:1.0，会把滑条设置冲掉。
+    if (![[NSFileManager defaultManager] fileExistsAtPath:kPrefsPath]) {
+        [self setHudOpacity:0.65];
+    }
 
     uint32_t size = 0;
     _NSGetExecutablePath(NULL, &size);

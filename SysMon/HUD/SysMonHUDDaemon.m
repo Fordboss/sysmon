@@ -67,10 +67,10 @@ static const CGFloat kBottomMargin = 92.0;
 @implementation SysMonDaemonWindow
 - (BOOL)_isWindowServerHostingManaged { return NO; }
 + (BOOL)_isSystemWindow { return YES; }
-- (BOOL)_isSecure { return YES; }
-- (BOOL)_shouldCreateContextAsSecure { return YES; }
-// TrollSpeed 同款：允许本窗口 hitTest，才能收到合成 UITouch 驱动拖动；
-// SpringBoard 托管窗口本身不拦截前台 App 的真实触摸。
+// v1.11：绝不能重写 _isSecure / _shouldCreateContextAsSecure 为 YES。
+// secure 窗口会被 SpringBoard 当不透明安全层合成，把半透明背景压成实心黑块；
+// v1.7 已真机验证真透明的 HUD 窗口没有这两项重写。
+// 仅保留拖动所需的 hitTest 放行。
 - (BOOL)_ignoresHitTest { return NO; }
 @end
 
@@ -254,11 +254,12 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     // SpringBoard 托管窗口不拦截前台 App 的真实触摸。
     window.userInteractionEnabled = YES;
 
-    UIViewController *vc = [[UIViewController alloc] init];
-    UIView *root = vc.view;
+    // 与 v1.7 真透明版一致：自建全屏 clearColor rootView，避免默认 VC.view 带不透明背景
+    UIView *root = [[UIView alloc] initWithFrame:screen];
     root.backgroundColor = [UIColor clearColor];
     root.userInteractionEnabled = YES;
-    window.rootViewController = vc;
+    window.rootViewController = [[UIViewController alloc] init];
+    window.rootViewController.view = root;
 
     CGPoint origin = SysMonPrefOrigin(screen);
     self.origin = origin;
@@ -300,6 +301,9 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
         [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"] load];
         id hosting = [[objc_getClass("SBSAccessibilityWindowHostingController") alloc] init];
         [hosting registerWindowWithContextID:contextId atLevel:window.windowLevel];
+        // 注册后再次确认窗口层无 opaque 背景，防止托管过程重置
+        window.backgroundColor = [UIColor clearColor];
+        window.opaque = NO;
         self.window = window;
         self.panel = panel;
     } else {
