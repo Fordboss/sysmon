@@ -17,34 +17,25 @@
 #import <mach/host_info.h>
 #import <mach/vm_page_size.h>
 
-#pragma mark - 私有类型与函数签名（不 import 私有头、不 link 私有框架）
+// v1.10：照搬 TrollSpeed 已验证的 HID→UITouch→UIPanGestureRecognizer 拖动链
+#import "TS/IOKit+SPI.h"
+#import "TS/BackboardServices.h"
+#import "TS/UIApplication+Private.h"
+#import "TS/UIEvent+Private.h"
+#import "TS/UITouch+Private.h"
+#import "TS/UITouch-KIFAdditions.h"
+#import "TS/AXEventRepresentation.h"
+#import "TS/TSEventFetcher.h"
 
-typedef const struct __IOHIDEvent * SysMonIOHIDEventRef;
-typedef const struct __IOHIDService * SysMonIOHIDServiceRef;
-typedef void (*SysMonHIDCallback)(void *, void *, SysMonIOHIDServiceRef, SysMonIOHIDEventRef);
-typedef void * (*SysMonRegisterHIDFn)(SysMonHIDCallback);
-
-@interface UIApplication (SysMonDaemonPrivate)
-- (void)_accessibilityInit;
-- (void)__completeAndRunAsPlugin;
-@end
+#pragma mark - 私有窗口与托管接口
 
 @interface UIWindow (SysMonDaemonPrivate)
 - (unsigned int)_contextId;
+- (BOOL)_ignoresHitTest;
 @end
 
 @interface SBSAccessibilityWindowHostingController : NSObject
 - (void)registerWindowWithContextID:(unsigned int)contextId atLevel:(double)level;
-@end
-
-@interface AXEventRepresentation : NSObject
-@property (nonatomic, readonly) BOOL isTouchDown;
-@property (nonatomic, readonly) BOOL isMove;
-@property (nonatomic, readonly) BOOL isCancel;
-@property (nonatomic, readonly) BOOL isLift;
-@property (nonatomic, readonly) BOOL isInRangeLift;
-+ (instancetype)representationWithHIDEvent:(SysMonIOHIDEventRef)event hidStreamIdentifier:(NSString *)identifier;
-- (CGPoint)location;
 @end
 
 #pragma mark - 常量
@@ -78,6 +69,9 @@ static const CGFloat kBottomMargin = 92.0;
 + (BOOL)_isSystemWindow { return YES; }
 - (BOOL)_isSecure { return YES; }
 - (BOOL)_shouldCreateContextAsSecure { return YES; }
+// TrollSpeed 同款：允许本窗口 hitTest，才能收到合成 UITouch 驱动拖动；
+// SpringBoard 托管窗口本身不拦截前台 App 的真实触摸。
+- (BOOL)_ignoresHitTest { return NO; }
 @end
 
 #pragma mark - 共享配置（主 App 与守护进程都读写同一 plist）
@@ -212,47 +206,38 @@ static double SysMonReadMem(void) {
 
 static SysMonDaemon *gDaemon = nil;
 
+// 与 TrollSpeed HUDApp.mm 的 _HUDEventCallback 同构：
+// 把全局 HID 触摸事件合成为 UITouch 注入本进程 UIApplication，由 UIPanGestureRecognizer 驱动拖动。
 static void SysMonHIDEventCallback(void *target, void *refcon,
-                                   SysMonIOHIDServiceRef service, SysMonIOHIDEventRef event) {
+                                   IOHIDServiceRef service, IOHIDEventRef event) {
     static Class repCls = Nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/AccessibilityUtilities.framework"] load];
         repCls = objc_getClass("AXEventRepresentation");
     });
-    if (!repCls || !event) return;
-    id rep = [repCls representationWithHIDEvent:event hidStreamIdentifier:@"UIApplicationEvents"];
+    AXEventRepresentation *rep = [repCls representationWithHIDEvent:event hidStreamIdentifier:@"UIApplicationEvents"];
     if (!rep) return;
 
-    // 用 KVC 避开 Foundation / UIKit 里其他同名 location 方法造成的重载歧义
-    NSValue *locValue = [rep valueForKey:@"location"];
-    if (![locValue isKindOfClass:[NSValue class]]) return;
-    CGPoint loc = locValue.CGPointValue;
-    BOOL down = [rep isTouchDown];
-    BOOL move = [rep isMove];
-    BOOL up = [rep isLift] || [rep isInRangeLift] || [rep isCancel];
-
     dispatch_async(dispatch_get_main_queue(), ^{
-        SysMonDaemon *d = gDaemon;
-        if (!d || !d.panel) return;
-        if (down) {
-            CGRect f = d.panel.frame;
-            if (CGRectContainsPoint(f, loc)) {
-                d.dragging = YES;
-                d.dragOffset = CGPointMake(loc.x - f.origin.x, loc.y - f.origin.y);
-            }
-        } else if (move && d.dragging) {
-            CGRect screen = [UIScreen mainScreen].bounds;
-            CGFloat x = MIN(MAX(loc.x - d.dragOffset.x, 4.0), CGRectGetWidth(screen) - kPanelW - 4.0);
-            CGFloat y = MIN(MAX(loc.y - d.dragOffset.y, 52.0), CGRectGetHeight(screen) - kPanelH - 8.0);
-            d.origin = CGPointMake(x, y);
-            d.panel.frame = CGRectMake(x, y, kPanelW, kPanelH);
-            NSMutableDictionary *prefs = SysMonLoadPrefs();
-            prefs[kKeyOriginX] = @(x);
-            prefs[kKeyOriginY] = @(y);
-            SysMonSavePrefs(prefs);
-        } else if (up) {
-            d.dragging = NO;
+        UIApplication *app = [UIApplication sharedApplication];
+        UIWindow *keyWindow = gDaemon.window ?: [[app windows] firstObject];
+        if (!keyWindow) return;
+        UIView *keyView = [keyWindow hitTest:[rep location] withEvent:nil];
+
+        UITouchPhase phase = UITouchPhaseEnded;
+        if ([rep isTouchDown]) phase = UITouchPhaseBegan;
+        else if ([rep isMove]) phase = UITouchPhaseMoved;
+        else if ([rep isCancel]) phase = UITouchPhaseCancelled;
+        else if ([rep isLift] || [rep isInRange] || [rep isInRangeLift]) phase = UITouchPhaseEnded;
+
+        NSInteger pointerId = [[[[rep handInfo] paths] firstObject] pathIdentity];
+        if (pointerId > 0) {
+            [TSEventFetcher receiveAXEventID:MIN(MAX(pointerId, 1), 98)
+                         atGlobalCoordinate:[rep location]
+                             withTouchPhase:phase
+                                   inWindow:keyWindow
+                                     onView:keyView];
         }
     });
 }
@@ -265,14 +250,14 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     window.backgroundColor = [UIColor clearColor];
     window.opaque = NO;
     window.windowLevel = 10000010.0;
-    // 窗口不接收触摸，确保底下任何 App 的操作都不受影响；
-    // 拖动由全局 HID 回调判断坐标后直接移动 panel。
-    window.userInteractionEnabled = NO;
+    // 与 TrollSpeed 一致：窗口本身允许 hitTest 以接收合成 UITouch 拖动；
+    // SpringBoard 托管窗口不拦截前台 App 的真实触摸。
+    window.userInteractionEnabled = YES;
 
     UIViewController *vc = [[UIViewController alloc] init];
     UIView *root = vc.view;
     root.backgroundColor = [UIColor clearColor];
-    root.userInteractionEnabled = NO;
+    root.userInteractionEnabled = YES;
     window.rootViewController = vc;
 
     CGPoint origin = SysMonPrefOrigin(screen);
@@ -282,6 +267,11 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     panel.layer.cornerRadius = 10.0;
     panel.clipsToBounds = YES;
     panel.alpha = SysMonPrefOpacity();
+    panel.userInteractionEnabled = YES;
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panGestureRecognized:)];
+    pan.minimumNumberOfTouches = 1;
+    pan.maximumNumberOfTouches = 1;
+    [panel addGestureRecognizer:pan];
     [root addSubview:panel];
 
     UIFont *font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
@@ -360,6 +350,27 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     self.memLabel.text  = [NSString stringWithFormat:@"内存 %.0f%%", mem * 100.0];
 }
 
+- (void)panGestureRecognized:(UIPanGestureRecognizer *)g {
+    if (!self.panel || !self.window) return;
+    CGPoint loc = [g locationInView:self.window];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.dragOffset = CGPointMake(loc.x - self.panel.frame.origin.x,
+                                      loc.y - self.panel.frame.origin.y);
+        return;
+    }
+    if (g.state == UIGestureRecognizerStateChanged || g.state == UIGestureRecognizerStateEnded) {
+        CGRect screen = [UIScreen mainScreen].bounds;
+        CGFloat x = MIN(MAX(loc.x - self.dragOffset.x, 4.0), CGRectGetWidth(screen) - kPanelW - 4.0);
+        CGFloat y = MIN(MAX(loc.y - self.dragOffset.y, 52.0), CGRectGetHeight(screen) - kPanelH - 8.0);
+        self.origin = CGPointMake(x, y);
+        self.panel.frame = CGRectMake(x, y, kPanelW, kPanelH);
+        NSMutableDictionary *prefs = SysMonLoadPrefs();
+        prefs[kKeyOriginX] = @(x);
+        prefs[kKeyOriginY] = @(y);
+        SysMonSavePrefs(prefs);
+    }
+}
+
 - (void)reloadPrefs {
     if (!self.panel) return;
     self.panel.alpha = SysMonPrefOpacity();
@@ -398,7 +409,9 @@ void SysMonRunHUDDaemon(void) {
         void (*UIApplicationInstantiateSingletonFn)(id) = (void (*)(id))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"UIApplicationInstantiateSingleton");
         void (*GSEventInitializeFn)(Boolean) = (void (*)(Boolean))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"GSEventInitialize");
         void (*GSEventPushRunLoopModeFn)(CFStringRef) = (void (*)(CFStringRef))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"GSEventPushRunLoopMode");
-        SysMonRegisterHIDFn registerHIDFn = (SysMonRegisterHIDFn)(void *)SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"BKSHIDEventRegisterEventCallback");
+        void * (*registerHIDFn)(void (*)(void *, void *, IOHIDServiceRef, IOHIDEventRef)) =
+            (void * (*)(void (*)(void *, void *, IOHIDServiceRef, IOHIDEventRef)))
+            SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"BKSHIDEventRegisterEventCallback");
 
         if (GSInitializeFn) GSInitializeFn();
         if (BKSDisplayServicesStartFn) BKSDisplayServicesStartFn();
@@ -417,6 +430,7 @@ void SysMonRunHUDDaemon(void) {
 
         gDaemon = [[SysMonDaemon alloc] init];
         [gDaemon buildUI];
+        [TSEventFetcher prepare];
         [gDaemon tick];
 
         // 0.5 秒独立采样，完全不依赖主 App 进程是否存活
