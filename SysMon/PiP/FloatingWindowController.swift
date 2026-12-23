@@ -43,6 +43,8 @@ final class FloatingWindowController: NSObject, ObservableObject {
     /// 极低幅度音频源，用于维持后台 audio 会话
     private var silentPlayer: AVAudioPlayer?
     private var renderTimer: DispatchSourceTimer?
+    /// v1.15：主进程 HUD 兜底时的后台任务，防止进程被立刻挂起导致数字停刷
+    private var inlineBgTask: UIBackgroundTaskIdentifier = .invalid
     private let frameIntervalSeconds: Double = 0.5
     private let frameSize = CGSize(width: 600, height: 300)   // v1.4：2:1 极小窗
     private static let opacityKey = "sysmon.pip.opacity"
@@ -159,6 +161,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
                 hudFallbackNote = "root 守护进程不可用（\(SysMonHUD.lastError())），已用主进程真透明 HUD 兜底"
                 isActive = true
                 lastError = nil
+                beginInlineBackgroundTask()
                 updateDiagnostics()
                 return
             }
@@ -277,6 +280,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
             hudActive = false
             SysMonHUD.stopDaemon()
             SysMonHUD.stopInlineHUD()
+            endInlineBackgroundTask()
             stopRendering()
             stopSilentAudio()
             deactivateAudioSession()
@@ -340,6 +344,28 @@ final class FloatingWindowController: NSObject, ObservableObject {
     private func stopSilentAudio() {
         silentPlayer?.stop()
         silentPlayer = nil
+    }
+
+    // MARK: - v1.15 主进程 HUD 保活
+
+    /// 主进程 HUD 兜底时，进程被挂起数字就不刷新了。
+    /// UIBackgroundTask 只争取几分钟，配合 audio 后台模式尽力维持；
+    /// 真正可靠的后台常驻仍然只能靠 root 守护进程。
+    private func beginInlineBackgroundTask() {
+        endInlineBackgroundTask()
+        inlineBgTask = UIApplication.shared.beginBackgroundTask(withName: "sysmon.inline.hud") { [weak self] in
+            Task { @MainActor in
+                self?.endInlineBackgroundTask()
+                // 到期后立刻再申请一次，尽量拖延被挂起的时间
+                self?.beginInlineBackgroundTask()
+            }
+        }
+    }
+
+    private func endInlineBackgroundTask() {
+        guard inlineBgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(inlineBgTask)
+        inlineBgTask = .invalid
     }
 
     private static func makeNearSilentWav(duration: Double) -> URL? {

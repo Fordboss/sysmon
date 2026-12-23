@@ -15,4 +15,7 @@
 + (BOOL)startInlineHUD;
 + (void)stopInlineHUD;
 
+/// v1.15：守护进程完整启动日志（定位 -hud 死在哪一步）
++ (NSString *)fullLog;
+
 @end

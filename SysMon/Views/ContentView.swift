@@ -292,6 +292,22 @@ struct ContentView: View {
                 }
 
                 noteText(floating.diagnostics, color: Color.white.opacity(0.4))
+
+                // v1.15：完整 daemon 启动日志。daemon 起不来时这一段是唯一定位依据。
+                if floating.isActive {
+                    DisclosureGroup {
+                        Text(SysMonHUD.fullLog())
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.55))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    } label: {
+                        Text("查看守护进程启动日志")
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(red: 1.0, green: 0.66, blue: 0.26).opacity(0.9))
+                    }
+                }
             }
         }
     }

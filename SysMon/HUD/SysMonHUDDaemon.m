@@ -146,6 +146,22 @@ static const CGFloat kBottomMargin = 92.0;
 - (BOOL)_ignoresHitTest { return NO; }
 @end
 
+/// v1.15：主进程兜底 HUD 的全屏 rootView。
+/// 它是 clearColor 但覆盖全屏，若照常参与 hitTest 会把整屏触摸都吃掉，
+/// 用户切到别的 App 就点不动了。这里只在「面板矩形」内放行触摸，其余全部穿透。
+@interface SysMonDaemonRootView : UIView
+@property (assign, nonatomic) CGRect interactiveRect;
+@end
+
+@implementation SysMonDaemonRootView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (CGRectIsEmpty(self.interactiveRect) || !CGRectContainsPoint(self.interactiveRect, point)) {
+        return nil;  // 面板以外：完全穿透，不拦截任何触摸
+    }
+    return [super hitTest:point withEvent:event];
+}
+@end
+
 #pragma mark - 共享配置（主 App 与守护进程都读写同一 plist）
 
 static NSMutableDictionary *SysMonLoadPrefs(void) {
@@ -280,9 +296,13 @@ static double SysMonReadMem(void) {
 /// v1.14：主进程兜底 HUD 用，不写守护进程的 pid/ready 标记文件
 @property (assign, nonatomic) BOOL isInline;
 - (void)registerNotifications;
+- (void)registerReloadOnly;
+- (void)reloadPrefs;
 @end
 
 static SysMonDaemon *gDaemon = nil;
+// v1.15：主进程兜底 HUD 的实例。HID 回调要在两个实例之间找窗口，故提前声明。
+static SysMonDaemon *gInlineDaemon = nil;
 
 // 与 TrollSpeed HUDApp.mm 的 _HUDEventCallback 同构：
 // 把全局 HID 触摸事件合成为 UITouch 注入本进程 UIApplication，由 UIPanGestureRecognizer 驱动拖动。
@@ -353,13 +373,19 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     // 与 TrollSpeed 一致：窗口本身允许 hitTest 以接收合成 UITouch 拖动；
     // SpringBoard 托管窗口不拦截前台 App 的真实触摸。
     window.userInteractionEnabled = YES;
-    // v1.14：主进程兜底时只做拖动，不参与 HID 合成（主进程有真实触摸事件）
-    if (self.isInline) window.windowLevel = UIWindowLevelAlert + 1.0;
 
     // 与 v1.7 真透明版一致：自建全屏 clearColor rootView，避免默认 VC.view 带不透明背景
-    UIView *root = [[UIView alloc] initWithFrame:screen];
-    root.backgroundColor = [UIColor clearColor];
-    root.userInteractionEnabled = YES;
+    UIView *root = nil;
+    if (self.isInline) {
+        SysMonDaemonRootView *rv = [[SysMonDaemonRootView alloc] initWithFrame:screen];
+        rv.backgroundColor = [UIColor clearColor];
+        rv.userInteractionEnabled = YES;
+        root = rv;
+    } else {
+        root = [[UIView alloc] initWithFrame:screen];
+        root.backgroundColor = [UIColor clearColor];
+        root.userInteractionEnabled = YES;
+    }
     window.rootViewController = [[UIViewController alloc] init];
     window.rootViewController.view = root;
 
@@ -379,6 +405,10 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     pan.maximumNumberOfTouches = 1;
     [panel addGestureRecognizer:pan];
     [root addSubview:panel];
+    if ([root isKindOfClass:[SysMonDaemonRootView class]]) {
+        // 只在面板矩形内放行触摸，其余穿透，避免吃掉整屏点击
+        ((SysMonDaemonRootView *)root).interactiveRect = panel.frame;
+    }
 
     UIFont *font = [UIFont monospacedDigitSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
     UIColor *netColor = [UIColor colorWithRed:1.0 green:0.72 blue:0.38 alpha:1.0];
@@ -397,25 +427,21 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     window.hidden = NO;
     [window makeKeyAndVisible];
 
-    // v1.14：主进程兜底 HUD 的窗口已经挂在本 App 自己的 UIWindowScene 上，
-    // 由系统正常合成即可真透明，**不能**再交给 SpringBoard 托管
-    // （跨进程托管在非 root 进程里必然失败，反而会把窗口弄成不透明黑块）。
-    if (self.isInline) {
-        self.window = window;
-        self.panel = panel;
-        SysMonDaemonLog(@"inline HUD window ready level=%.0f", window.windowLevel);
-        return;
-    }
-
+    // v1.15（关键修正）：主进程兜底 HUD **也必须**交给 SpringBoard 托管。
+    // v1.14 为了“更干净”跳过了托管，结果窗口只是普通 App 窗口，App 一进后台就被
+    // SpringBoard 移出屏幕 —— 表现就是「应用内透明能看到网速，一离开应用悬浮窗就没了」。
+    // v1.7 之所以能在别的 App 之上真透明显示，靠的正是这里的 registerWindowWithContextID。
+    // TrollStore 签名让 com.apple.springboard.accessibility-window-hosting 权限真实生效，
+    // 主进程同样能托管（v1.7 已真机验证）。
     unsigned int contextId = [window _contextId];
     if (contextId == 0) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false);
         contextId = [window _contextId];
     }
-    SysMonDaemonLog(@"buildUI window=%@ contextId=%u", window, contextId);
+    SysMonDaemonLog(@"buildUI window=%@ contextId=%u inline=%d", window, contextId, (int)self.isInline);
     if (contextId != 0) {
         [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"] load];
-        // v1.13：与 TrollSpeed HUDMainApplicationDelegate 一致，用 NSInvocation 调用，
+        // 与 TrollSpeed HUDMainApplicationDelegate 一致，用 NSInvocation 调用，
         // 避免 ARM64 下 unsigned int + double 的直接消息发送参数约定差异。
         self.hostingController = [[objc_getClass("SBSAccessibilityWindowHostingController") alloc] init];
         double windowLevel = window.windowLevel;
@@ -436,7 +462,7 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
         }
         SysMonDaemonLog(@"registered ready inline=%d", (int)self.isInline);
     } else {
-        // 极端兜底：窗口仍留在 App 进程内（仅前台可见），不至于彻底白干
+        // 窗口仍留在 App 进程内（仅前台可见），不至于彻底白干
         self.window = window;
         self.panel = panel;
         if (!self.isInline) {
@@ -457,6 +483,17 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     int reloadToken = 0;
     notify_register_dispatch(kReloadNotify.UTF8String, &reloadToken, dispatch_get_main_queue(), ^(int token) {
         [gDaemon reloadPrefs];
+        [gInlineDaemon reloadPrefs];
+    });
+}
+
+/// v1.15：主进程兜底**绝不能**注册 dismiss（那条通知会 exit(0)，会把主 App 杀掉），
+/// 只注册透明度/位置刷新。
+- (void)registerReloadOnly {
+    int reloadToken = 0;
+    notify_register_dispatch(kReloadNotify.UTF8String, &reloadToken, dispatch_get_main_queue(), ^(int token) {
+        [gDaemon reloadPrefs];
+        [gInlineDaemon reloadPrefs];
     });
 }
 
@@ -527,7 +564,12 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     self.panel.alpha = SysMonPrefOpacity();
     CGPoint origin = SysMonPrefOrigin([UIScreen mainScreen].bounds);
     self.origin = origin;
-    self.panel.frame = CGRectMake(origin.x, origin.y, kPanelW, kPanelH);
+    CGRect newFrame = CGRectMake(origin.x, origin.y, kPanelW, kPanelH);
+    self.panel.frame = newFrame;
+    UIView *rootView = self.panel.superview;
+    if ([rootView isKindOfClass:[SysMonDaemonRootView class]]) {
+        ((SysMonDaemonRootView *)rootView).interactiveRect = newFrame;
+    }
 }
 
 /// v1.14：主进程兜底时，没有 HID 回调合成 touch，直接用手势自身的坐标拖动即可。
@@ -546,7 +588,13 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
         CGFloat x = MIN(MAX(loc.x - self.dragOffset.x, 4.0), CGRectGetWidth(screen) - kPanelW - 4.0);
         CGFloat y = MIN(MAX(loc.y - self.dragOffset.y, 52.0), CGRectGetHeight(screen) - kPanelH - 8.0);
         self.origin = CGPointMake(x, y);
-        self.panel.frame = CGRectMake(x, y, kPanelW, kPanelH);
+        CGRect newFrame = CGRectMake(x, y, kPanelW, kPanelH);
+        self.panel.frame = newFrame;
+        // v1.15：面板移动后同步可触摸区域，否则拖动后点不到
+        UIView *rootView = self.panel.superview;
+        if ([rootView isKindOfClass:[SysMonDaemonRootView class]]) {
+            ((SysMonDaemonRootView *)rootView).interactiveRect = newFrame;
+        }
         NSMutableDictionary *prefs = SysMonLoadPrefs();
         prefs[kKeyOriginX] = @(x);
         prefs[kKeyOriginY] = @(y);
@@ -729,8 +777,6 @@ void SysMonRunHUDDaemon(void) {
 
 #pragma mark - v1.14 主进程兜底 HUD（root 守护进程起不来时用）
 
-static SysMonDaemon *gInlineDaemon = nil;
-
 BOOL SysMonRunInlineHUD(void) {
     @autoreleasepool {
         if (gInlineDaemon && gInlineDaemon.panel && gInlineDaemon.window) {
@@ -747,6 +793,7 @@ BOOL SysMonRunInlineHUD(void) {
         }
         [daemon tick];
         [NSTimer scheduledTimerWithTimeInterval:0.5 target:daemon selector:@selector(tick) userInfo:nil repeats:YES];
+        [daemon registerReloadOnly];
         SysMonDaemonLog(@"inline HUD up");
         return YES;
     }

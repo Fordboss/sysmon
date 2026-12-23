@@ -30,6 +30,12 @@ static NSString *SysMonDaemonLogTail(void) {
     NSInteger take = MIN(6, n);
     return [[lines subarrayWithRange:NSMakeRange(n - take, take)] componentsJoinedByString:@" | "];
 }
+
+/// v1.15：完整日志（主界面「查看完整日志」用），便于一次性定位 daemon 死在哪一步
++ (NSString *)fullLog {
+    NSString *s = [NSString stringWithContentsOfFile:kLogPath encoding:NSUTF8StringEncoding error:nil];
+    return s ?: @"（没有日志，说明 -hud 进程根本没执行到写日志）";
+}
 static NSString *const kKeyOpacity    = @"opacity";
 
 static NSString *gLastError = @"";
