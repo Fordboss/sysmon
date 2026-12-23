@@ -12,9 +12,9 @@ concurrency:
 jobs:
   build:
     name: Build SysMon
-    # macos-14 已被 GitHub 下线（表现为作业直接 cancelled、0 个 step），
-    # 必须用 macos-15（自带 Xcode 16.x）。
-    runs-on: macos-15
+    # macos-14 已被 GitHub 下线（表现为作业直接 cancelled、0 个 step）。
+    # macos-15 ARM 队列拥堵时切到 macos-15-intel（同样自带 Xcode 16.x，可编 arm64 iOS）。
+    runs-on: macos-15-intel
     timeout-minutes: 30
 
     steps:
