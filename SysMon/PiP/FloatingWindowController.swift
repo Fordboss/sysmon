@@ -157,8 +157,9 @@ final class FloatingWindowController: NSObject, ObservableObject {
             // 保证「至少是透明的」；代价是 App 进后台会被系统冻结、网速停刷。
             if SysMonHUD.startInlineHUD() {
                 hudActive = true
-                channel = "主进程 HUD(后台会停刷)"
-                hudFallbackNote = "root 守护进程不可用（\(SysMonHUD.lastError())），已用主进程真透明 HUD 兜底"
+                channel = "主进程 HUD(SpringBoard 托管)"
+                let why = SysMonHUD.lastError() ?? ""
+                hudFallbackNote = "root 守护进程不可用（\(why)），已用主进程真透明 HUD 兜底"
                 isActive = true
                 lastError = nil
                 beginInlineBackgroundTask()
@@ -166,7 +167,8 @@ final class FloatingWindowController: NSObject, ObservableObject {
                 return
             }
             channel = "画中画(HUD失败)"
-            hudFallbackNote = "独立 HUD 启动失败：\(SysMonHUD.lastError())，已回退画中画"
+            let whyPip = SysMonHUD.lastError() ?? ""
+            hudFallbackNote = "独立 HUD 启动失败：\(whyPip)，已回退画中画"
         } else {
             channel = "画中画"
         }

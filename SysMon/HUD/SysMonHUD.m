@@ -32,7 +32,7 @@ static NSString *SysMonDaemonLogTail(void) {
 }
 
 /// v1.15：完整日志（主界面「查看完整日志」用），便于一次性定位 daemon 死在哪一步
-+ (NSString *)fullLog {
+static NSString *SysMonDaemonFullLog(void) {
     NSString *s = [NSString stringWithContentsOfFile:kLogPath encoding:NSUTF8StringEncoding error:nil];
     return s ?: @"（没有日志，说明 -hud 进程根本没执行到写日志）";
 }
@@ -41,6 +41,10 @@ static NSString *const kKeyOpacity    = @"opacity";
 static NSString *gLastError = @"";
 
 @implementation SysMonHUD
+
++ (NSString *)fullLog {
+    return SysMonDaemonFullLog();
+}
 
 + (BOOL)supported {
     dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
