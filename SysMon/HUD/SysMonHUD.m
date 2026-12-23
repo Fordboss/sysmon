@@ -19,7 +19,17 @@ static NSString *const kDismissNotify = @"com.sysmon.hud.dismiss";
 static NSString *const kReloadNotify  = @"com.sysmon.hud.reload";
 static NSString *const kPidPath       = @"/var/mobile/Library/Caches/com.sysmon.hud.pid";
 static NSString *const kReadyPath     = @"/var/mobile/Library/Caches/com.sysmon.hud.ready";
+static NSString *const kLogPath       = @"/var/mobile/Library/Caches/com.sysmon.hud.log";
 static NSString *const kPrefsPath     = @"/var/mobile/Library/Preferences/com.sysmon.hud.plist";
+
+static NSString *SysMonDaemonLogTail(void) {
+    NSString *s = [NSString stringWithContentsOfFile:kLogPath encoding:NSUTF8StringEncoding error:nil];
+    if (!s || s.length == 0) return @"";
+    NSArray<NSString *> *lines = [s componentsSeparatedByString:@"\n"];
+    NSArray<NSString *> *tail = [lines subarrayWithRange:NSMakeRange(MAX(0, (NSInteger)lines.count - 8),
+                                                                     MIN(8, lines.count))];
+    return [tail componentsJoinedByString:@" | "];
+}
 static NSString *const kKeyOpacity    = @"opacity";
 
 static NSString *gLastError = @"";
@@ -118,7 +128,9 @@ static NSString *gLastError = @"";
         }
     }
     if (!ready) {
-        gLastError = reason ?: [NSString stringWithFormat:@"HUD 守护进程 pid=%d 2 秒内未完成窗口注册", pid];
+        NSString *base = reason ?: [NSString stringWithFormat:@"HUD 守护进程 pid=%d 2 秒内未完成窗口注册", pid];
+        NSString *logTail = SysMonDaemonLogTail();
+        gLastError = logTail.length ? [NSString stringWithFormat:@"%@ · 日志: %@", base, logTail] : base;
         return NO;
     }
     return YES;
