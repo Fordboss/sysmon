@@ -11,6 +11,7 @@
 #import <stdarg.h>
 #import <stdio.h>
 #import <fcntl.h>
+#import <errno.h>
 #import <ifaddrs.h>
 #import <sys/socket.h>
 #import <net/if.h>
@@ -19,6 +20,7 @@
 #import <mach/mach.h>
 #import <mach/host_info.h>
 #import <mach/vm_page_size.h>
+#import <mach-o/dyld.h>
 
 // v1.10：照搬 TrollSpeed 已验证的 HID→UITouch→UIPanGestureRecognizer 拖动链
 #import "TS/IOKit+SPI.h"
@@ -273,6 +275,10 @@ static double SysMonReadMem(void) {
 @property (assign, nonatomic) double smoothDown;
 @property (assign, nonatomic) double smoothUp;
 @property (strong, nonatomic) SBSAccessibilityWindowHostingController *hostingController;
+/// v1.14：主进程兜底 HUD 用，建窗前绑定到当前 UIWindowScene（否则 _contextId 恒为 0）
+@property (assign, nonatomic) BOOL bindToScene;
+/// v1.14：主进程兜底 HUD 用，不写守护进程的 pid/ready 标记文件
+@property (assign, nonatomic) BOOL isInline;
 - (void)registerNotifications;
 @end
 
@@ -318,13 +324,37 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
 
 - (void)buildUI {
     CGRect screen = [UIScreen mainScreen].bounds;
-    SysMonDaemonWindow *window = [[SysMonDaemonWindow alloc] initWithFrame:screen];
+    SysMonDaemonWindow *window = nil;
+    if (self.isInline) {
+        // v1.14：主进程兜底 HUD 必须绑定现有 UIWindowScene，
+        // 否则 _contextId 恒为 0，registerWindow 不生效（v1.6 踩过的坑）。
+        UIWindowScene *scene = nil;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]] &&
+                s.activationState != UISceneActivationStateBackground &&
+                s.activationState != UISceneActivationStateUnattached) {
+                scene = (UIWindowScene *)s;
+                break;
+            }
+        }
+        if (scene) {
+            window = [[SysMonDaemonWindow alloc] initWithWindowScene:scene];
+            window.frame = scene.coordinateSpace.bounds;
+        } else {
+            window = [[SysMonDaemonWindow alloc] initWithFrame:screen];
+        }
+        SysMonDaemonLog(@"inline buildUI scene=%@", scene);
+    } else {
+        window = [[SysMonDaemonWindow alloc] initWithFrame:screen];
+    }
     window.backgroundColor = [UIColor clearColor];
     window.opaque = NO;
     window.windowLevel = 10000010.0;
     // 与 TrollSpeed 一致：窗口本身允许 hitTest 以接收合成 UITouch 拖动；
     // SpringBoard 托管窗口不拦截前台 App 的真实触摸。
     window.userInteractionEnabled = YES;
+    // v1.14：主进程兜底时只做拖动，不参与 HID 合成（主进程有真实触摸事件）
+    if (self.isInline) window.windowLevel = UIWindowLevelAlert + 1.0;
 
     // 与 v1.7 真透明版一致：自建全屏 clearColor rootView，避免默认 VC.view 带不透明背景
     UIView *root = [[UIView alloc] initWithFrame:screen];
@@ -341,7 +371,10 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     panel.clipsToBounds = YES;
     panel.alpha = SysMonPrefOpacity();
     panel.userInteractionEnabled = YES;
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panGestureRecognized:)];
+    // v1.14：主进程兜底时用真实触摸手势拖动（HID 合成链只在 root 守护进程里有效）
+    SEL panAction = self.isInline ? @selector(panGestureRecognizedInline:)
+                                  : @selector(panGestureRecognized:);
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:panAction];
     pan.minimumNumberOfTouches = 1;
     pan.maximumNumberOfTouches = 1;
     [panel addGestureRecognizer:pan];
@@ -363,6 +396,16 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
 
     window.hidden = NO;
     [window makeKeyAndVisible];
+
+    // v1.14：主进程兜底 HUD 的窗口已经挂在本 App 自己的 UIWindowScene 上，
+    // 由系统正常合成即可真透明，**不能**再交给 SpringBoard 托管
+    // （跨进程托管在非 root 进程里必然失败，反而会把窗口弄成不透明黑块）。
+    if (self.isInline) {
+        self.window = window;
+        self.panel = panel;
+        SysMonDaemonLog(@"inline HUD window ready level=%.0f", window.windowLevel);
+        return;
+    }
 
     unsigned int contextId = [window _contextId];
     if (contextId == 0) {
@@ -388,14 +431,18 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
         window.opaque = NO;
         self.window = window;
         self.panel = panel;
-        [@"ready" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        SysMonDaemonLog(@"registered ready");
+        if (!self.isInline) {
+            [@"ready" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+        SysMonDaemonLog(@"registered ready inline=%d", (int)self.isInline);
     } else {
         // 极端兜底：窗口仍留在 App 进程内（仅前台可见），不至于彻底白干
         self.window = window;
         self.panel = panel;
-        [@"no-context" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        SysMonDaemonLog(@"no-context");
+        if (!self.isInline) {
+            [@"no-context" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+        SysMonDaemonLog(@"no-context inline=%d", (int)self.isInline);
     }
 }
 
@@ -483,6 +530,33 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     self.panel.frame = CGRectMake(origin.x, origin.y, kPanelW, kPanelH);
 }
 
+/// v1.14：主进程兜底时，没有 HID 回调合成 touch，直接用手势自身的坐标拖动即可。
+- (void)panGestureRecognizedInline:(UIPanGestureRecognizer *)g {
+    if (!self.panel) return;
+    UIView *container = self.window ?: g.view.superview;
+    if (!container) return;
+    CGPoint loc = [g locationInView:container];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.dragOffset = CGPointMake(loc.x - self.panel.frame.origin.x,
+                                      loc.y - self.panel.frame.origin.y);
+        return;
+    }
+    if (g.state == UIGestureRecognizerStateChanged || g.state == UIGestureRecognizerStateEnded) {
+        CGRect screen = [UIScreen mainScreen].bounds;
+        CGFloat x = MIN(MAX(loc.x - self.dragOffset.x, 4.0), CGRectGetWidth(screen) - kPanelW - 4.0);
+        CGFloat y = MIN(MAX(loc.y - self.dragOffset.y, 52.0), CGRectGetHeight(screen) - kPanelH - 8.0);
+        self.origin = CGPointMake(x, y);
+        self.panel.frame = CGRectMake(x, y, kPanelW, kPanelH);
+        NSMutableDictionary *prefs = SysMonLoadPrefs();
+        prefs[kKeyOriginX] = @(x);
+        prefs[kKeyOriginY] = @(y);
+        SysMonSavePrefs(prefs);
+        if (g.state == UIGestureRecognizerStateEnded) {
+            notify_post(kReloadNotify.UTF8String);
+        }
+    }
+}
+
 @end
 
 @implementation SysMonDaemonDelegate
@@ -502,16 +576,63 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
 
 #pragma mark - 进程入口
 
-static void *SysMonDlsym(NSString *framework, NSString *symbol) {
-    // dlopen 自带引用计数缓存，重复调用开销极低，不要拿 void* 塞进 NSDictionary
-    void *handle = dlopen([framework UTF8String], RTLD_LAZY | RTLD_LOCAL);
-    return handle ? dlsym(handle, [symbol UTF8String]) : NULL;
+// v1.14（iOS 16 关键修复）：
+// iOS 16 起私有框架全部并入 dyld 共享缓存，且框架名大小写敏感：
+// 正确名字是 BackBoardServices（大写 B），旧代码写的 BackboardServices（小写 b）在 iOS 16 上
+// dlopen 直接返回 NULL（errno=2）。
+// 后果是 GSInitialize / BKSDisplayServicesStart / UIApplicationInitialize /
+// UIApplicationInstantiateSingleton / BKSHIDEventRegisterEventCallback 全部为 NULL，
+// UIApplication 单例永远建不出来（日志里 app=(null)），delegate 的建窗函数不会被调用，
+// 窗口不存在 → 进程退出 → 主 App 回退画中画 → 黑块 + 网速不刷新。
+//
+// 现在：先按正确大小写 dlopen（配合 RTLD_GLOBAL 让符号进全局作用域），
+// 再走 dlsym(RTLD_DEFAULT) 全镜像搜索——UIKit 本身就链接了 BackBoardServices，
+// 因此即使 dlopen 被共享缓存拒绝，符号也能从已加载镜像里取到。
+static void *SysMonBKSResolve(NSString *symbol) {
+    static dispatch_once_t onceToken;
+    static void *handles[8] = {NULL};
+    static int handleCount = 0;
+    dispatch_once(&onceToken, ^{
+        // 这几个符号分散在不同框架里，缺一个就会整链失败：
+        //   GSInitialize / GSEventInitialize / GSEventPushRunLoopMode -> GraphicsServices
+        //   UIApplicationInitialize / UIApplicationInstantiateSingleton -> UIKit
+        //   BKSDisplayServicesStart / BKSHIDEventRegisterEventCallback -> BackBoardServices
+        NSArray<NSString *> *paths = @[
+            @"/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices",
+            @"/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices",
+            @"/usr/lib/libGraphicsServices.dylib",
+            @"BackBoardServices",
+            @"GraphicsServices",
+            @"UIKit",
+            @"/System/Library/Frameworks/UIKit.framework/UIKit",
+            @"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices",
+        ];
+        for (NSString *p in paths) {
+            if (handleCount >= 8) break;
+            void *h = dlopen([p UTF8String], RTLD_LAZY | RTLD_GLOBAL);
+            SysMonDaemonLog(@"dlopen %@ -> %p", p, h);
+            if (h) handles[handleCount++] = h;
+        }
+    });
+    // 1) 全局作用域（最可靠：UIKit / 私有框架已映射进本进程时直接可取）
+    void *sym = dlsym(RTLD_DEFAULT, [symbol UTF8String]);
+    if (sym) return sym;
+    // 2) 逐个 handle 精确查找
+    for (int i = 0; i < handleCount; i++) {
+        sym = dlsym(handles[i], [symbol UTF8String]);
+        if (sym) return sym;
+    }
+    return NULL;
 }
 
 int SysMonCheckHUDDaemon(void) {
     NSString *s = [NSString stringWithContentsOfFile:kPidPath encoding:NSUTF8StringEncoding error:nil];
     pid_t pid = s ? (pid_t)s.intValue : 0;
-    if (pid > 0 && kill(pid, 0) == 0) return 1;
+    if (pid <= 0) return 0;
+    if (kill(pid, 0) == 0) return 1;
+    // v1.14：守护进程以 root 身份运行，主 App 是 mobile，kill 会返回 EPERM。
+    // EPERM 说明进程存在但无权发信号，必须算「活着」，否则会误判成「已退出」。
+    if (errno == EPERM) return 1;
     return 0;
 }
 
@@ -521,11 +642,24 @@ void SysMonRunHUDDaemon(void) {
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         [@"" writeToFile:kLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         SysMonDaemonLog(@"entry pid=%d", getpid());
+
+        // v1.14：清掉上一个残留的守护进程。
+        // 主 App 以 mobile 身份运行，无法对 root 守护进程发信号（EPERM），
+        // 所以必须由本进程（root）自己回收旧实例，否则会不断堆积僵尸进程。
+        NSString *oldPidStr = [NSString stringWithContentsOfFile:kPidPath encoding:NSUTF8StringEncoding error:nil];
+        pid_t oldPid = oldPidStr ? (pid_t)oldPidStr.intValue : 0;
+        if (oldPid > 0 && oldPid != getpid() && kill(oldPid, 0) == 0) {
+            SysMonDaemonLog(@"killing stale daemon pid=%d", oldPid);
+            kill(oldPid, SIGKILL);
+            usleep(200000);
+        }
         NSSetUncaughtExceptionHandler(&SysMonDaemonException);
         signal(SIGABRT, SysMonDaemonSignal);
         signal(SIGSEGV, SysMonDaemonSignal);
         signal(SIGBUS, SysMonDaemonSignal);
         signal(SIGILL, SysMonDaemonSignal);
+        signal(SIGTERM, SysMonDaemonSignal);
+        signal(SIGHUP, SysMonDaemonSignal);
         [[NSString stringWithFormat:@"%d", getpid()] writeToFile:kPidPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
         [[NSFileManager defaultManager] removeItemAtPath:kReadyPath error:nil];
 
@@ -534,21 +668,27 @@ void SysMonRunHUDDaemon(void) {
         CFRunLoopGetCurrent();
         SysMonDaemonLog(@"screen+runloop ok");
 
-        NSString *bs = @"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices";
-        void *bsHandle = dlopen([bs UTF8String], RTLD_LAZY | RTLD_LOCAL);
-        SysMonDaemonLog(@"BackboardServices dlopen=%p err=%s", bsHandle, dlerror() ?: "none");
-        void (*GSInitializeFn)(void) = (void (*)(void))SysMonDlsym(bs, @"GSInitialize");
-        void (*BKSDisplayServicesStartFn)(void) = (void (*)(void))SysMonDlsym(bs, @"BKSDisplayServicesStart");
-        void (*UIApplicationInitializeFn)(void) = (void (*)(void))SysMonDlsym(bs, @"UIApplicationInitialize");
-        void (*UIApplicationInstantiateSingletonFn)(id) = (void (*)(id))SysMonDlsym(bs, @"UIApplicationInstantiateSingleton");
-        void (*GSEventInitializeFn)(Boolean) = (void (*)(Boolean))SysMonDlsym(bs, @"GSEventInitialize");
-        void (*GSEventPushRunLoopModeFn)(CFStringRef) = (void (*)(CFStringRef))SysMonDlsym(bs, @"GSEventPushRunLoopMode");
+        // v1.14：符号解析统一走 SysMonBKSResolve（已在内部 dlopen 正确大小写的
+        // BackBoardServices 并以 RTLD_GLOBAL 加载，再从 RTLD_DEFAULT 取符号）。
+        void (*GSInitializeFn)(void) = (void (*)(void))SysMonBKSResolve(@"GSInitialize");
+        void (*BKSDisplayServicesStartFn)(void) = (void (*)(void))SysMonBKSResolve(@"BKSDisplayServicesStart");
+        void (*UIApplicationInitializeFn)(void) = (void (*)(void))SysMonBKSResolve(@"UIApplicationInitialize");
+        void (*UIApplicationInstantiateSingletonFn)(id) = (void (*)(id))SysMonBKSResolve(@"UIApplicationInstantiateSingleton");
+        void (*GSEventInitializeFn)(Boolean) = (void (*)(Boolean))SysMonBKSResolve(@"GSEventInitialize");
+        void (*GSEventPushRunLoopModeFn)(CFStringRef) = (void (*)(CFStringRef))SysMonBKSResolve(@"GSEventPushRunLoopMode");
         void * (*registerHIDFn)(void (*)(void *, void *, IOHIDServiceRef, IOHIDEventRef)) =
             (void * (*)(void (*)(void *, void *, IOHIDServiceRef, IOHIDEventRef)))
-            SysMonDlsym(bs, @"BKSHIDEventRegisterEventCallback");
+            SysMonBKSResolve(@"BKSHIDEventRegisterEventCallback");
         SysMonDaemonLog(@"dlsym GS=%p BKS=%p UIInit=%p UISingle=%p HID=%p",
                         GSInitializeFn, BKSDisplayServicesStartFn, UIApplicationInitializeFn,
                         UIApplicationInstantiateSingletonFn, registerHIDFn);
+
+        if (!UIApplicationInstantiateSingletonFn) {
+            // 拿不到单例工厂，插件进程无法成立，明确落盘而不是静默退出
+            SysMonDaemonLog(@"FATAL: UIApplicationInstantiateSingleton unresolved (iOS %@)", [UIDevice currentDevice].systemVersion);
+            [@"no-context" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            return;
+        }
 
         if (GSInitializeFn) GSInitializeFn();
         if (BKSDisplayServicesStartFn) BKSDisplayServicesStartFn();
@@ -585,4 +725,39 @@ void SysMonRunHUDDaemon(void) {
         CFRunLoopRun();
         SysMonDaemonLog(@"runloop returned");
     }
+}
+
+#pragma mark - v1.14 主进程兜底 HUD（root 守护进程起不来时用）
+
+static SysMonDaemon *gInlineDaemon = nil;
+
+BOOL SysMonRunInlineHUD(void) {
+    @autoreleasepool {
+        if (gInlineDaemon && gInlineDaemon.panel && gInlineDaemon.window) {
+            return YES;
+        }
+        SysMonDaemon *daemon = [[SysMonDaemon alloc] init];
+        daemon.isInline = YES;
+        gInlineDaemon = daemon;
+        [daemon buildUI];
+        if (!daemon.window || !daemon.panel) {
+            SysMonDaemonLog(@"inline HUD failed: no window/panel");
+            gInlineDaemon = nil;
+            return NO;
+        }
+        [daemon tick];
+        [NSTimer scheduledTimerWithTimeInterval:0.5 target:daemon selector:@selector(tick) userInfo:nil repeats:YES];
+        SysMonDaemonLog(@"inline HUD up");
+        return YES;
+    }
+}
+
+void SysMonStopInlineHUD(void) {
+    SysMonDaemon *daemon = gInlineDaemon;
+    if (!daemon) return;
+    gInlineDaemon = nil;
+    [daemon.window setHidden:YES];
+    daemon.window = nil;
+    daemon.panel = nil;
+    SysMonDaemonLog(@"inline HUD stopped");
 }

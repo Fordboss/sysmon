@@ -151,6 +151,17 @@ final class FloatingWindowController: NSObject, ObservableObject {
                 updateDiagnostics()
                 return
             }
+            // v1.14：root 守护进程起不来时，先在主 App 进程内建真透明 HUD（v1.7 已验证可透视），
+            // 保证「至少是透明的」；代价是 App 进后台会被系统冻结、网速停刷。
+            if SysMonHUD.startInlineHUD() {
+                hudActive = true
+                channel = "主进程 HUD(后台会停刷)"
+                hudFallbackNote = "root 守护进程不可用（\(SysMonHUD.lastError())），已用主进程真透明 HUD 兜底"
+                isActive = true
+                lastError = nil
+                updateDiagnostics()
+                return
+            }
             channel = "画中画(HUD失败)"
             hudFallbackNote = "独立 HUD 启动失败：\(SysMonHUD.lastError())，已回退画中画"
         } else {
@@ -265,6 +276,7 @@ final class FloatingWindowController: NSObject, ObservableObject {
         if hudActive {
             hudActive = false
             SysMonHUD.stopDaemon()
+            SysMonHUD.stopInlineHUD()
             stopRendering()
             stopSilentAudio()
             deactivateAudioSession()

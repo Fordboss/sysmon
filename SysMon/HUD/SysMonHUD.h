@@ -11,4 +11,8 @@
 + (void)setHudOpacity:(double)opacity;
 + (NSString *)lastError;
 
+/// v1.14：root 守护进程不可用时的兜底——在主 App 进程内建真透明 HUD（可透视，后台会冻结）。
++ (BOOL)startInlineHUD;
++ (void)stopInlineHUD;
+
 @end

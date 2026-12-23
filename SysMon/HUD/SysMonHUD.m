@@ -26,9 +26,9 @@ static NSString *SysMonDaemonLogTail(void) {
     NSString *s = [NSString stringWithContentsOfFile:kLogPath encoding:NSUTF8StringEncoding error:nil];
     if (!s || s.length == 0) return @"";
     NSArray<NSString *> *lines = [s componentsSeparatedByString:@"\n"];
-    NSArray<NSString *> *tail = [lines subarrayWithRange:NSMakeRange(MAX(0, (NSInteger)lines.count - 8),
-                                                                     MIN(8, lines.count))];
-    return [tail componentsJoinedByString:@" | "];
+    NSInteger n = (NSInteger)lines.count;
+    NSInteger take = MIN(6, n);
+    return [[lines subarrayWithRange:NSMakeRange(n - take, take)] componentsJoinedByString:@" | "];
 }
 static NSString *const kKeyOpacity    = @"opacity";
 
@@ -66,11 +66,24 @@ static NSString *gLastError = @"";
     pid_t pid = s ? (pid_t)s.intValue : 0;
     notify_post(kDismissNotify.UTF8String);
     if (pid > 0) {
-        for (int i = 0; i < 20 && kill(pid, 0) == 0; i++) usleep(50000);
-        if (kill(pid, 0) == 0) kill(pid, SIGKILL);
+        // v1.14：dev 以 root 运行，mobile 发信号会 EPERM，所以只轮询不做强杀
+        for (int i = 0; i < 20 && SysMonCheckHUDDaemon() == 1; i++) usleep(50000);
+        if (SysMonCheckHUDDaemon() == 1) kill(pid, SIGKILL);  // 通常 EPERM，无害
     }
     [[NSFileManager defaultManager] removeItemAtPath:kPidPath error:nil];
     [[NSFileManager defaultManager] removeItemAtPath:kReadyPath error:nil];
+}
+
++ (BOOL)startInlineHUD {
+    @try {
+        return SysMonRunInlineHUD() ? YES : NO;
+    } @catch (NSException *e) {
+        return NO;
+    }
+}
+
++ (void)stopInlineHUD {
+    SysMonStopInlineHUD();
 }
 
 + (BOOL)startDaemon {
