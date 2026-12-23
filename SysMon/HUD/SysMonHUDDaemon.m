@@ -9,6 +9,9 @@
 #import <string.h>
 #import <stdlib.h>
 #import <ifaddrs.h>
+#import <sys/socket.h>
+#import <net/if.h>
+#import <net/if_var.h>
 #import <net/if_dl.h>
 #import <mach/mach.h>
 #import <mach/host_info.h>
@@ -19,6 +22,7 @@
 typedef const struct __IOHIDEvent * SysMonIOHIDEventRef;
 typedef const struct __IOHIDService * SysMonIOHIDServiceRef;
 typedef void (*SysMonHIDCallback)(void *, void *, SysMonIOHIDServiceRef, SysMonIOHIDEventRef);
+typedef void * (*SysMonRegisterHIDFn)(SysMonHIDCallback);
 
 @interface UIApplication (SysMonDaemonPrivate)
 - (void)_accessibilityInit;
@@ -220,7 +224,8 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
     id rep = [repCls representationWithHIDEvent:event hidStreamIdentifier:@"UIApplicationEvents"];
     if (!rep) return;
 
-    CGPoint loc = [rep location];
+    // 避开 Foundation / UIKit 里其他同名 location 方法造成的重载歧义
+    CGPoint loc = ((CGPoint (*)(id, SEL))objc_msgSend)(rep, @selector(location));
     BOOL down = [rep isTouchDown];
     BOOL move = [rep isMove];
     BOOL up = [rep isLift] || [rep isInRangeLift] || [rep isCancel];
@@ -391,7 +396,7 @@ void SysMonRunHUDDaemon(void) {
         void (*UIApplicationInstantiateSingletonFn)(id) = (void (*)(id))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"UIApplicationInstantiateSingleton");
         void (*GSEventInitializeFn)(Boolean) = (void (*)(Boolean))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"GSEventInitialize");
         void (*GSEventPushRunLoopModeFn)(CFStringRef) = (void (*)(CFStringRef))SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"GSEventPushRunLoopMode");
-        SysMonHIDCallback registerHIDFn = (SysMonHIDCallback)(void *)SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"BKSHIDEventRegisterEventCallback");
+        SysMonRegisterHIDFn registerHIDFn = (SysMonRegisterHIDFn)(void *)SysMonDlsym(@"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices", @"BKSHIDEventRegisterEventCallback");
 
         if (GSInitializeFn) GSInitializeFn();
         if (BKSDisplayServicesStartFn) BKSDisplayServicesStartFn();
