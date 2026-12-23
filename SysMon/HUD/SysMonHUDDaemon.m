@@ -10,6 +10,7 @@
 #import <net/if_dl.h>
 #import <mach/mach.h>
 #import <mach/host_info.h>
+#import <mach/vm_page_size.h>
 
 #pragma mark - 私有类型与函数签名（不 import 私有头、不 link 私有框架）
 
