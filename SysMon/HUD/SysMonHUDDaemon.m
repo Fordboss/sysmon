@@ -82,7 +82,7 @@ static void SysMonDaemonSignal(int sig) {
 }
 
 static void SysMonDaemonException(NSException *e) {
-    SysMonDaemonLog("EXCEPTION %@: %@", [e name], [e reason]);
+    SysMonDaemonLog(@"EXCEPTION %@: %@", [e name], [e reason]);
     _exit(99);
 }
 static NSString *const kKeyOpacity    = @"opacity";
@@ -369,7 +369,7 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, false);
         contextId = [window _contextId];
     }
-    SysMonDaemonLog("buildUI window=%@ contextId=%u", window, contextId);
+    SysMonDaemonLog(@"buildUI window=%@ contextId=%u", window, contextId);
     if (contextId != 0) {
         [[NSBundle bundleWithPath:@"/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"] load];
         // v1.13：与 TrollSpeed HUDMainApplicationDelegate 一致，用 NSInvocation 调用，
@@ -389,13 +389,13 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
         self.window = window;
         self.panel = panel;
         [@"ready" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        SysMonDaemonLog("registered ready");
+        SysMonDaemonLog(@"registered ready");
     } else {
         // 极端兜底：窗口仍留在 App 进程内（仅前台可见），不至于彻底白干
         self.window = window;
         self.panel = panel;
         [@"no-context" writeToFile:kReadyPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        SysMonDaemonLog("no-context");
+        SysMonDaemonLog(@"no-context");
     }
 }
 
@@ -487,15 +487,15 @@ static void SysMonHIDEventCallback(void *target, void *refcon,
 
 @implementation SysMonDaemonDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    SysMonDaemonLog("didFinishLaunching enter");
+    SysMonDaemonLog(@"didFinishLaunching enter");
     SysMonDaemon *daemon = gDaemon;
-    if (!daemon) { SysMonDaemonLog("didFinishLaunching gDaemon=nil"); return YES; }
+    if (!daemon) { SysMonDaemonLog(@"didFinishLaunching gDaemon=nil"); return YES; }
     [daemon buildUI];
     [TSEventFetcher prepare];
     [daemon tick];
     [NSTimer scheduledTimerWithTimeInterval:0.5 target:daemon selector:@selector(tick) userInfo:nil repeats:YES];
     [daemon registerNotifications];
-    SysMonDaemonLog("didFinishLaunching done");
+    SysMonDaemonLog(@"didFinishLaunching done");
     return YES;
 }
 @end
@@ -520,7 +520,7 @@ void SysMonRunHUDDaemon(void) {
         [[NSFileManager defaultManager] createDirectoryAtPath:[kPidPath stringByDeletingLastPathComponent]
                                   withIntermediateDirectories:YES attributes:nil error:nil];
         [@"" writeToFile:kLogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        SysMonDaemonLog("entry pid=%d", getpid());
+        SysMonDaemonLog(@"entry pid=%d", getpid());
         NSSetUncaughtExceptionHandler(&SysMonDaemonException);
         signal(SIGABRT, SysMonDaemonSignal);
         signal(SIGSEGV, SysMonDaemonSignal);
@@ -532,11 +532,11 @@ void SysMonRunHUDDaemon(void) {
         // v1.13：逐行对齐 TrollSpeed HUDApp.mm 的 -hud 初始化链，逐步落盘便于定位
         [UIScreen initialize];
         CFRunLoopGetCurrent();
-        SysMonDaemonLog("screen+runloop ok");
+        SysMonDaemonLog(@"screen+runloop ok");
 
         NSString *bs = @"/System/Library/PrivateFrameworks/BackboardServices.framework/BackboardServices";
         void *bsHandle = dlopen([bs UTF8String], RTLD_LAZY | RTLD_LOCAL);
-        SysMonDaemonLog("BackboardServices dlopen=%p err=%s", bsHandle, dlerror() ?: "none");
+        SysMonDaemonLog(@"BackboardServices dlopen=%p err=%s", bsHandle, dlerror() ?: "none");
         void (*GSInitializeFn)(void) = (void (*)(void))SysMonDlsym(bs, @"GSInitialize");
         void (*BKSDisplayServicesStartFn)(void) = (void (*)(void))SysMonDlsym(bs, @"BKSDisplayServicesStart");
         void (*UIApplicationInitializeFn)(void) = (void (*)(void))SysMonDlsym(bs, @"UIApplicationInitialize");
@@ -546,19 +546,19 @@ void SysMonRunHUDDaemon(void) {
         void * (*registerHIDFn)(void (*)(void *, void *, IOHIDServiceRef, IOHIDEventRef)) =
             (void * (*)(void (*)(void *, void *, IOHIDServiceRef, IOHIDEventRef)))
             SysMonDlsym(bs, @"BKSHIDEventRegisterEventCallback");
-        SysMonDaemonLog("dlsym GS=%p BKS=%p UIInit=%p UISingle=%p HID=%p",
+        SysMonDaemonLog(@"dlsym GS=%p BKS=%p UIInit=%p UISingle=%p HID=%p",
                         GSInitializeFn, BKSDisplayServicesStartFn, UIApplicationInitializeFn,
                         UIApplicationInstantiateSingletonFn, registerHIDFn);
 
         if (GSInitializeFn) GSInitializeFn();
         if (BKSDisplayServicesStartFn) BKSDisplayServicesStartFn();
         if (UIApplicationInitializeFn) UIApplicationInitializeFn();
-        SysMonDaemonLog("BKS init done");
+        SysMonDaemonLog(@"BKS init done");
 
         if (UIApplicationInstantiateSingletonFn) UIApplicationInstantiateSingletonFn(objc_getClass("SysMonDaemonApplication"));
         [UIApplication.sharedApplication setDelegate:[[SysMonDaemonDelegate alloc] init]];
         [UIApplication.sharedApplication _accessibilityInit];
-        SysMonDaemonLog("singleton+delegate ok app=%@", UIApplication.sharedApplication);
+        SysMonDaemonLog(@"singleton+delegate ok app=%@", UIApplication.sharedApplication);
 
         [NSRunLoop currentRunLoop];
         if (registerHIDFn) {
@@ -568,21 +568,21 @@ void SysMonRunHUDDaemon(void) {
             if (GSEventInitializeFn) GSEventInitializeFn(0);
             if (GSEventPushRunLoopModeFn) GSEventPushRunLoopModeFn(kCFRunLoopDefaultMode);
         }
-        SysMonDaemonLog("HID+GSEvent ok");
+        SysMonDaemonLog(@"HID+GSEvent ok");
 
         // delegate 的 didFinishLaunchingWithOptions: 会在 __completeAndRunAsPlugin 中建窗，
         // 因此 gDaemon 必须在此之前就绪。
         gDaemon = [[SysMonDaemon alloc] init];
         [UIApplication.sharedApplication __completeAndRunAsPlugin];
-        SysMonDaemonLog("completeAndRunAsPlugin done ready=%@",
+        SysMonDaemonLog(@"completeAndRunAsPlugin done ready=%@",
                         [NSString stringWithContentsOfFile:kReadyPath encoding:NSUTF8StringEncoding error:nil] ?: @"none");
 
         // v1.13：保底 runloop source，避免事件链未装好时 CFRunLoopRun 立即空转返回导致进程退出
         CFRunLoopSourceContext ctx = {0};
         CFRunLoopSourceRef keep = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx);
         if (keep) CFRunLoopAddSource(CFRunLoopGetMain(), keep, kCFRunLoopDefaultMode);
-        SysMonDaemonLog("runloop enter");
+        SysMonDaemonLog(@"runloop enter");
         CFRunLoopRun();
-        SysMonDaemonLog("runloop returned");
+        SysMonDaemonLog(@"runloop returned");
     }
 }
